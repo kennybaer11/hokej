@@ -308,7 +308,7 @@ def telegram_text(team, opp, game, changes, flagged, best, min_ev=0.03):
     if best:
         out.append("")
         for r in best[:4]:
-            bet = ("1+ point" if r["point"] == 0.5 else "2+ points") if r["side"] == "over" else "no point"
+            bet = f"{int(r['point'] + 0.5)}+ point" + ("s" if r["point"] > 1 else "") if r["side"] == "over" else "no point"
             out.append(f"✅ paper pick: <b>{e(r['player'])}</b> {bet} @ {r['price']:.2f} "
                        f"{BOOK_NAMES.get(r['book'], r['book'])} (EV {r['ev']:+.0%})")
     out.append(f"\n<i>Check Sazkabet / Betano: a price at or above \"worth it from\" is value - then "

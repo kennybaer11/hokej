@@ -46,6 +46,7 @@ py -m nhlmodel news EDM              # one-off: today's reported lines vs last g
 | Fortuna | "Hráč získá kanadský bod" (1+), "2 a více" (2+); all players; ~13% margin | **automatic**: headless browser, public pages, no login, 20 s between page loads (robots.txt) |
 | Sazkabet (Allwyn) | "Kanadské body" tab: yes / no / 2+; all players; ~9% margin | **clipboard**: the site blocks automated browsers |
 | Betano | "Body více než/méně než" O/U; ~15 top players; ~7.5% margin | **clipboard**: the site blocks automated browsers |
+| Chance | "Počet kanadských bodů hráče": yes / no / 2+ / 3+; all players; ~8.7% margin | **clipboard** (Chance blocks scripts); the webscraper.io extension is an option, as in bpoints |
 
 ```powershell
 py -m nhlmodel edges --team EDM      # Fortuna (automatic) + Odds API if a key is present

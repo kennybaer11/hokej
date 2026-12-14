@@ -114,8 +114,36 @@ def parse_betano(text):
     return m
 
 
+CHANCE_HEAD = "Počet kanadských bodů hráče v zápasu včetně prodloužení"
+CHANCE_LABELS = {"Získá bod": (0.5, "over"), "Nezíská bod": (0.5, "under"),
+                 "Získá 2 a více bodů": (1.5, "over"), "Získá 3 a více bodů": (2.5, "over")}
+
+
+def parse_chance(text):
+    """Chance: per player 'Získá bod' / 'Nezíská bod' / 'Získá 2 a více bodů' / 'Získá 3 a více bodů'."""
+    L, m = _lines(text), {}
+    for i, s in enumerate(L):
+        if s != CHANCE_HEAD:
+            continue
+        j, name = i + 1, None
+        while j < len(L):
+            x = L[j]
+            if x in CHANCE_LABELS and j + 1 < len(L) and _isf(L[j + 1]) and name:
+                point, side = CHANCE_LABELS[x]
+                _add(m, "chance", _swap(name), point, side, _f(L[j + 1]))
+                j += 2
+            elif j + 1 < len(L) and L[j + 1] in CHANCE_LABELS and not _isf(x):
+                name = x
+                j += 1
+            else:
+                break  # end of the market
+    return m
+
+
 def parse_any(text):
     """Detect the bookmaker from the copied text."""
+    if CHANCE_HEAD in text:
+        return "chance", parse_chance(text)
     if "kanadských bodů - " in text or "Nezíská kanadský bod" in text:
         return "sazka", parse_sazka(text)
     if "Body více než/méně než" in text:
