@@ -47,7 +47,7 @@ def _local(s):
 
 
 class Watcher:
-    def __init__(self, day=None, threshold=0.05, update=True, min_ev=0.03, regions="us", fortuna=True, log=print):
+    def __init__(self, day=None, threshold=0.05, update=True, min_ev=0.03, regions="us", fortuna=True, betano=True, log=print):
         self.day = day or nhl_today()
         self.threshold, self.min_ev, self.log = threshold, min_ev, log
         if update:
@@ -70,6 +70,7 @@ class Watcher:
             self.odds = None
             self.odds_note = str(e)
         self.use_fortuna, self._fortuna = fortuna, None
+        self.betano = books.Betano(log=log) if betano else None
 
     @property
     def fortuna(self):
@@ -82,7 +83,7 @@ class Watcher:
         return self._fortuna
 
     def has_prices(self):
-        return self.odds is not None or self.use_fortuna
+        return self.odds is not None or self.use_fortuna or self.betano is not None
 
     def close(self):
         if self._fortuna:
@@ -129,6 +130,15 @@ class Watcher:
                 _merge(merged, m)
             except Exception as e:
                 notes.append(f"fortuna error: {e}")
+        if self.betano is not None and self.betano.blocked:
+            notes.append("betano: off - " + self.betano.blocked)
+        elif self.betano is not None and not self.betano.blocked:
+            try:
+                m = self.betano.prices(game["home"], game["away"], tag=tag)
+                notes.append(f"betano {len(m)} players" if m else "betano: no points market yet")
+                _merge(merged, m)
+            except Exception as e:
+                notes.append(f"betano error: {e}")
         if self.odds is not None:
             try:
                 ev = self.event_for(game)
@@ -259,7 +269,7 @@ class Watcher:
     def run(self, interval=120, once=False, gap=1.5):
         self.log(f"Watching {self.day}: {len(self.slate)} games. Model fit through {self.model.ref}. "
                  f"Alerts -> {ALERTS}")
-        self.log(f"Prices: Fortuna {'on' if self.use_fortuna else 'off'}; Odds API "
+        self.log(f"Prices: Fortuna {'on' if self.use_fortuna else 'off'}; Betano {'on' if self.betano else 'off'}; Odds API "
                  + (f"on ({self.odds.regions})" if self.odds else "off")
                  + f"; picks with EV >= {self.min_ev:.0%} go to {edges.PAPER.name}")
         for g in self.slate:
@@ -378,7 +388,7 @@ def file_logger(path=WATCH_LOG):
     return log
 
 
-def forever(interval=120, min_ev=0.03, fortuna=True, wake_hour_et=6, log=print):
+def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6, log=print):
     """Watch every NHL day, one after another, until stopped. After the last faceoff of a day it
     settles finished paper picks, then sleeps until wake_hour_et (US Eastern) of the next day -
     lines news usually appears around morning skates, ~11:00-13:00 ET (17:00-19:00 CET)."""
@@ -394,7 +404,7 @@ def forever(interval=120, min_ev=0.03, fortuna=True, wake_hour_et=6, log=print):
         day = nhl_today()
         try:
             log(f"\n===== {datetime.now():%Y-%m-%d %H:%M} new day {day} =====")
-            w = Watcher(day=day, min_ev=min_ev, fortuna=fortuna, log=log)
+            w = Watcher(day=day, min_ev=min_ev, fortuna=fortuna, betano=betano, log=log)
             try:
                 w.run(interval=interval)
             finally:

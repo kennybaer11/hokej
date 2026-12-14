@@ -47,7 +47,7 @@ LEGEND = ("\nbase = projection from the player's own recent role; diff = effect 
 
 
 def cmd_news(a):
-    w = Watcher(update=not a.no_update, fortuna=False)
+    w = Watcher(update=not a.no_update, fortuna=False, betano=False)
     team = a.team.upper()
     if team not in w.teams:
         sys.exit(f"{team} has no game on {w.day}")
@@ -64,10 +64,11 @@ EDGE_LEGEND = ("\nbet: over 0.5 = 1+ point, under 0.5 = no point, over 1.5 = 2+ 
 def cmd_watch(a):
     if a.forever:
         from .watch import file_logger, forever
-        forever(interval=a.interval, min_ev=a.min_ev, fortuna=not a.no_fortuna, log=file_logger())
+        forever(interval=a.interval, min_ev=a.min_ev, fortuna=not a.no_fortuna, betano=not a.no_betano,
+                log=file_logger())
         return
     w = Watcher(day=a.day, threshold=a.threshold, update=not a.no_update, min_ev=a.min_ev, regions=a.regions,
-                fortuna=not a.no_fortuna)
+                fortuna=not a.no_fortuna, betano=not a.no_betano)
     try:
         w.run(interval=a.interval, once=a.once)
     finally:
@@ -75,7 +76,7 @@ def cmd_watch(a):
 
 
 def cmd_edges(a):
-    w = Watcher(update=not a.no_update, regions=a.regions, fortuna=not a.no_fortuna)
+    w = Watcher(update=not a.no_update, regions=a.regions, fortuna=not a.no_fortuna, betano=not a.no_betano)
     try:
         scan(w, min_ev=a.min_ev, limit=a.limit, teams=[t.upper() for t in a.team] if a.team else None)
     finally:
@@ -85,7 +86,7 @@ def cmd_edges(a):
 
 def cmd_paste(a):
     text = Path(a.file).read_text(encoding="utf-8") if a.file else books.clipboard()
-    w = Watcher(update=False, fortuna=False)
+    w = Watcher(update=False, fortuna=False, betano=False)
     print(paste(w, a.team.upper(), text, min_ev=a.min_ev, log_picks=not a.no_log))
     print(EDGE_LEGEND)
 
@@ -147,6 +148,7 @@ def main(argv=None):
     p.add_argument("--min-ev", type=float, default=0.03, help="log/alert picks with at least this EV")
     p.add_argument("--regions", default="us", help="Odds API regions, e.g. us or us,eu (cost x regions)")
     p.add_argument("--no-fortuna", action="store_true", help="don't read Fortuna prices")
+    p.add_argument("--no-betano", action="store_true", help="don't read Betano prices")
     p.add_argument("--forever", action="store_true",
                    help="keep watching day after day (log in data/watch.log); used by the Windows auto-start")
     p.set_defaults(f=cmd_watch)
@@ -156,6 +158,7 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=15)
     p.add_argument("--regions", default="us")
     p.add_argument("--no-fortuna", action="store_true")
+    p.add_argument("--no-betano", action="store_true")
     p.add_argument("--no-update", action="store_true")
     p.set_defaults(f=cmd_edges)
     p = sub.add_parser("paste", help="evaluate a points market copied from Sazkabet / Betano / Fortuna")

@@ -169,6 +169,91 @@ def save_snapshot(book, home, away, offers, tag, raw=None):
                     "raw": raw[:200000] if raw else None}, ensure_ascii=False), encoding="utf-8")
 
 
+# ---------------- Betano reader ----------------
+class Blocked(RuntimeError):
+    """Betano answered with something other than its JSON (block or challenge page)."""
+
+
+def parse_betano_json(data):
+    """'Body více než/méně než' (market type 5708) from a /api/zapas-sance/... response."""
+    m = {}
+    markets = (data.get("event") or {}).get("markets") or data.get("markets") or []
+    for mk in markets:
+        t = mk.get("tableLayout") or {}
+        if str(mk.get("type")) != "5708" or not t.get("rows"):
+            continue
+        for row in t["rows"]:
+            for gs in row.get("groupSelections", []):
+                point = float(gs["line"])
+                for s in gs.get("selections", []):
+                    side = "over" if s.get("name", "").startswith("Více") else "under" if s.get("name", "").startswith("Méně") else None
+                    if side and s.get("price"):
+                        _add(m, "betano", row["title"], point, side, float(s["price"]))
+    return m
+
+
+class Betano:
+    """Betano's own JSON feed (the one behind its pages), read the way the aces project reads it:
+    plain requests from this PC, one per game, a few seconds apart. If Betano ever answers with
+    anything but JSON (a block or a challenge), the reader switches itself off for the rest of the
+    day and says so - it never tries to get past it."""
+    BASE = "https://www.betano.cz"
+    LEAGUE = "/api/sport/ledni-hokej/usa/nhl/10118/"
+    UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36"
+    GAP = 3.0
+
+    def __init__(self, log=print):
+        self.log, self._last, self._events, self.blocked = log, 0.0, None, None
+
+    def _get(self, path):
+        import urllib.error
+        import urllib.request
+        if self.blocked:
+            raise Blocked(self.blocked)
+        wait = self.GAP - (time.monotonic() - self._last)
+        if wait > 0:
+            time.sleep(wait)
+        self._last = time.monotonic()
+        req = urllib.request.Request(self.BASE + path, headers={"User-Agent": self.UA, "Accept": "application/json"})
+        try:
+            r = urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429, 503):
+                self.blocked = f"Betano answered HTTP {e.code} - reader off for today"
+                self.log(self.blocked)
+                raise Blocked(self.blocked)
+            raise
+        ct = r.headers.get("content-type", "")
+        body = r.read()
+        if "json" not in ct:
+            self.blocked = f"Betano answered {ct or 'no content type'} instead of JSON - reader off for today"
+            self.log(self.blocked)
+            raise Blocked(self.blocked)
+        return json.loads(body)["data"]
+
+    def match_path(self, home, away):
+        if self._events is None:
+            lg = self._get(self.LEAGUE)
+            self._events = [e for b in lg.get("blocks", []) for e in b.get("events", [])]
+        for e in self._events:
+            slug = e.get("url", "")
+            if NICK[home] in slug and NICK[away] in slug:
+                return "/api" + slug
+        return None
+
+    def prices(self, home, away, tag="scan"):
+        path = self.match_path(home, away)
+        if not path:
+            return {}
+        offers = parse_betano_json(self._get(path))
+        if offers:
+            save_snapshot("betano", home, away, offers, tag)
+        return offers
+
+    def close(self):
+        pass
+
+
 # ---------------- Fortuna reader ----------------
 class Fortuna:
     LIST = "https://www.ifortuna.cz/sazeni/hokej/usa-3/nhl"
