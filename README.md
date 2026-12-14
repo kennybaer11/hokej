@@ -203,6 +203,11 @@ Line-change spots:
 
 The raw lineup effect overshoots by about 2×, so `LINE_WEIGHT = 0.5` trusts half of it.
 
+Memory: scoring rates weight past games by a mix of a 120-day half-life (70%) and a 480-day one
+(30%). With 120 days alone the model overreacted to early-season form. In Nov–Dec 2026, players
+running hot got 35.4% against 31.1% actual, and cold ones 48.7% against 52.2%. The mix halves that
+error with no loss in overall accuracy. Bookmakers price form toward the long-term level too.
+
 Calibration: the raw model was too compressed. Depth players were about 3 points too high and stars too low.
 It is corrected with λ_cal = 1.12 · λ^1.2, fitted on Jan–Mar 2026 and checked on Nov–Dec 2026. On
 the check period every probability bucket is within 1–2 points, and the 2+ points rate matches

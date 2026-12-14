@@ -18,14 +18,14 @@ def _ll(p, y):
     return -(y * math.log(p) + (1 - y) * math.log(1 - p))
 
 
-def run(games, start, end="9999-12-31", min_gp=5, log=print):
+def run(games, start, end="9999-12-31", min_gp=5, log=print, **model_kw):
     days = sorted({g["date"] for g in games if start <= g["date"] <= end})
     by_day = defaultdict(list)
     for g in games:
         by_day[g["date"]].append(g)
     recs = []
     for n, d in enumerate(days, 1):
-        m = Model(games, asof=d)
+        m = Model(games, asof=d, **model_kw)
         for g in by_day[d]:
             for ab in (g["home"], g["away"]):
                 lu = lineup_from_game(g, ab, names=False)

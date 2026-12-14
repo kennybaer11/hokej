@@ -25,6 +25,10 @@ A_IPP_EV = 8         # on-ice EV goals
 A_IPP_PP = 5         # on-ice PP goals
 B_OTH = 20           # games
 LINE_WEIGHT = 0.5    # fraction of the lineup-implied change to trust (tuned by backtest)
+# Game weights for scoring rates: a mix of a 120-day and a 480-day half-life. Pure 120 days
+# overreacted to early-season form (hot players too high, cold too low), which bookmakers price
+# toward the long-term level. Tuned by backtest; 0 = pure 120 days.
+LONG_MIX = 0.3
 # Calibration lam_cal = CAL_C * lam_raw ** CAL_K, fitted on Jan-Mar 2026 walk-forward results and
 # checked on Nov-Dec 2026. The raw model was too compressed (depth players too high, stars too low).
 CAL_C = 1.12
@@ -57,7 +61,7 @@ def american(p):
 
 
 class Model:
-    def __init__(self, games, asof=None, half_life=120, toi_half_life=21):
+    def __init__(self, games, asof=None, half_life=120, toi_half_life=21, long_mix=None, long_half_life=480):
         """Fit on games strictly before `asof` (ISO date). Default: all games."""
         if asof:
             games = [g for g in games if g["date"] < asof]
@@ -75,7 +79,8 @@ class Model:
 
         for g in games:
             age = _days(g["date"], ref)
-            w = 0.5 ** (age / half_life)
+            mix = LONG_MIX if long_mix is None else long_mix
+            w = (1 - mix) * 0.5 ** (age / half_life) + mix * 0.5 ** (age / long_half_life)
             wt = 0.5 ** (age / toi_half_life)
             for ab, tv in g["teams"].items():
                 T = self.t[ab]
