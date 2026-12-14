@@ -55,8 +55,8 @@ py -m nhlmodel paste                 # one-off: evaluate what is on the clipboar
 ```
 
 With `paste --watch` running, open the game on Sazkabet (**Kanadské body** tab) or Chance (the market
-is on the game page), press Ctrl+A, Ctrl+C, and the table appears in that window with a toast saying
-how many PICKs there are. Other things you copy are ignored, and the same copy is evaluated once.
+is on the game page), press Ctrl+A, Ctrl+C, and the table appears in that window, ending with a line
+that names the PICKs. Other things you copy are ignored, and the same copy is evaluated once.
 The bookmaker is detected from the text and the game from the player names (give a team, e.g.
 `paste EDM`, to force it). Picks are not logged once the game has started. Every price read is saved to `data/odds/<date>/`.
 

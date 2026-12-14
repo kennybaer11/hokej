@@ -423,10 +423,8 @@ def clip_watch(min_ev=0.03, log_picks=True, poll=0.5, log=print):
         log(f"\n[{datetime.now():%H:%M:%S}] {book} market copied")
         out = paste(w, None, text, min_ev=min_ev, log_picks=log_picks, log=log)
         log(out)
-        picks = [l for l in out.splitlines() if l.endswith("PICK")]
-        notify(f"{book}: {len(offer_map)} players read",
-               (f"{len(picks)} PICK(s): " + "; ".join(l[:22].strip() for l in picks)) if picks else "no PICK",
-               log)
+        picks = [l[:22].strip() for l in out.splitlines() if l.endswith("PICK")]
+        log(f"=> {len(picks)} PICK(s): " + "; ".join(picks) if picks else "=> no PICK")
 
 
 def file_logger(path=WATCH_LOG):
