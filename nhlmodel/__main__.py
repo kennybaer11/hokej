@@ -8,7 +8,7 @@ from . import backtest, ingest
 from .model import Model, lineup_from_game
 from .report import table
 from . import books, settle
-from .watch import Watcher, paste, scan
+from .watch import Watcher, clip_watch, paste, scan
 
 
 def cmd_update(a):
@@ -85,9 +85,16 @@ def cmd_edges(a):
 
 
 def cmd_paste(a):
-    text = Path(a.file).read_text(encoding="utf-8") if a.file else books.clipboard()
+    if a.watch:
+        print(EDGE_LEGEND)
+        try:
+            clip_watch(min_ev=a.min_ev, log_picks=not a.no_log)
+        except KeyboardInterrupt:
+            print("stopped")
+        return
+    text = Path(a.file).read_text(encoding="utf-8") if a.file else books.clipboard_text()
     w = Watcher(update=False, fortuna=False, betano=False)
-    print(paste(w, a.team.upper(), text, min_ev=a.min_ev, log_picks=not a.no_log))
+    print(paste(w, a.team.upper() if a.team else None, text, min_ev=a.min_ev, log_picks=not a.no_log))
     print(EDGE_LEGEND)
 
 
@@ -161,8 +168,9 @@ def main(argv=None):
     p.add_argument("--no-betano", action="store_true")
     p.add_argument("--no-update", action="store_true")
     p.set_defaults(f=cmd_edges)
-    p = sub.add_parser("paste", help="evaluate a points market copied from Sazkabet / Betano / Fortuna")
-    p.add_argument("team", help="either team of the game, e.g. EDM")
+    p = sub.add_parser("paste", help="evaluate a points market copied from Chance / Sazkabet / Betano / Fortuna")
+    p.add_argument("team", nargs="?", help="either team of the game, e.g. EDM (default: found from the players)")
+    p.add_argument("--watch", action="store_true", help="keep running and evaluate every market you copy")
     p.add_argument("--file", help="read the copied text from a file instead of the clipboard")
     p.add_argument("--min-ev", type=float, default=0.03)
     p.add_argument("--no-log", action="store_true", help="don't log picks to paper_bets.csv")

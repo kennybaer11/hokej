@@ -350,16 +350,35 @@ def scan(w, min_ev=0.0, limit=15, teams=None, log=print):
             log("\n".join("  " + x for x in edges.format_rows(rows, min_ev=min_ev, limit=limit).splitlines()))
 
 
+def detect_game(w, offer_map):
+    """Which of today's games the copied players belong to (most names matched). None if unclear."""
+    best, best_n = None, 0
+    for g in w.slate:
+        n = sum(1 for name in offer_map if edges._match(w.model, name, (g["home"], g["away"])))
+        if n > best_n:
+            best, best_n = g, n
+    return best if best_n >= 3 else None
+
+
 def paste(w, team, text, min_ev=0.03, log_picks=True, log=print):
-    """Evaluate prices copied from a bookmaker page (Sazkabet / Betano / Fortuna)."""
-    if team not in w.teams:
-        return f"{team} has no game on {w.day}"
-    _, game = w.teams[team]
+    """Evaluate prices copied from a bookmaker page (Chance / Sazkabet / Betano / Fortuna).
+    team=None: find the game from the player names."""
     book, offer_map = books.parse_any(text)
     if not offer_map:
-        return ("Could not find a points market in the clipboard. Copy the whole market section: Sazkabet "
-                "'Kanadské body' tab, Betano 'Body více než/méně než' (after ZOBRAZIT VŠE), or Fortuna "
-                "'Hráč získá kanadský bod'.")
+        return ("Could not find a points market in the clipboard. Copy the whole market section: Chance "
+                "game page, Sazkabet 'Kanadské body' tab, Betano 'Body více než/méně než' (after ZOBRAZIT "
+                "VŠE), or Fortuna 'Hráč získá kanadský bod'.")
+    if team:
+        if team not in w.teams:
+            return f"{team} has no game on {w.day}"
+        _, game = w.teams[team]
+    else:
+        game = detect_game(w, offer_map)
+        if not game:
+            return f"{book}: {len(offer_map)} players read, but they don't match any game on {w.day}"
+    if _utc(game["start"]) <= datetime.now(timezone.utc):
+        log(f"(note: {game['away']} @ {game['home']} has already started - prices are live, picks not logged)")
+        log_picks = False
     books.save_snapshot(book, game["home"], game["away"], offer_map, "paste", raw=text)
     rows = w.evaluate_game(game, offer_map)
     out = [f"{book}: {len(offer_map)} players read  ({game['away']} @ {game['home']}, faceoff {_local(game['start'])})",
@@ -374,6 +393,40 @@ def paste(w, team, text, min_ev=0.03, log_picks=True, log=print):
             from . import publish
             publish.safe_push(log=out.append)
     return "\n".join(out)
+
+
+def clip_watch(min_ev=0.03, log_picks=True, poll=0.5, log=print):
+    """Evaluate every bookmaker points market that gets copied to the clipboard, until Ctrl+C.
+    Other clipboard content is ignored. The same text copied twice is evaluated once."""
+    import hashlib
+    w, seen = None, set()
+    seq = books.clipboard_seq()
+    log("Watching the clipboard. On the bookmaker page press Ctrl+A, Ctrl+C - results appear here. "
+        "Ctrl+C in this window stops.")
+    while True:
+        time.sleep(poll)
+        now_seq = books.clipboard_seq()
+        if now_seq is not None and now_seq == seq:
+            continue
+        seq = now_seq
+        text = books.clipboard_text()
+        h = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+        if h in seen or not text.strip():
+            continue
+        seen.add(h)
+        book, offer_map = books.parse_any(text)
+        if not offer_map:
+            continue
+        if w is None or w.day != nhl_today():
+            log("Loading the model ...")
+            w = Watcher(update=False, fortuna=False, betano=False, log=log)
+        log(f"\n[{datetime.now():%H:%M:%S}] {book} market copied")
+        out = paste(w, None, text, min_ev=min_ev, log_picks=log_picks, log=log)
+        log(out)
+        picks = [l for l in out.splitlines() if l.endswith("PICK")]
+        notify(f"{book}: {len(offer_map)} players read",
+               (f"{len(picks)} PICK(s): " + "; ".join(l[:22].strip() for l in picks)) if picks else "no PICK",
+               log)
 
 
 def file_logger(path=WATCH_LOG):

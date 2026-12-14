@@ -50,12 +50,15 @@ py -m nhlmodel news EDM              # one-off: today's reported lines vs last g
 
 ```powershell
 py -m nhlmodel edges --team EDM      # Fortuna (automatic) + Odds API if a key is present
-py -m nhlmodel paste EDM             # after copying a Sazkabet/Betano/Fortuna points market
+py -m nhlmodel paste --watch         # leave open: every points market you copy is evaluated
+py -m nhlmodel paste                 # one-off: evaluate what is on the clipboard now
 ```
 
-To copy from Sazkabet, open the match, click the **Kanadské body** tab, select the whole market area
-with the mouse, then Ctrl+C. For Betano, open **Body více než/méně než** and click **ZOBRAZIT VŠE**
-first. The bookmaker is detected from the text. Every price read is saved to `data/odds/<date>/`.
+With `paste --watch` running, open the game on Sazkabet (**Kanadské body** tab) or Chance (the market
+is on the game page), press Ctrl+A, Ctrl+C, and the table appears in that window with a toast saying
+how many PICKs there are. Other things you copy are ignored, and the same copy is evaluated once.
+The bookmaker is detected from the text and the game from the player names (give a team, e.g.
+`paste EDM`, to force it). Picks are not logged once the game has started. Every price read is saved to `data/odds/<date>/`.
 
 Setup: `py -m pip install playwright` and `py -m playwright install chromium`, both already done on this PC.
 The watcher reads Fortuna on line-change alerts and again about 10 minutes before faceoff (closing
@@ -111,8 +114,8 @@ Run it for 4–6 weeks before betting real money. Daily routine:
    On a line change it reads Fortuna, shows a toast, and logs PICKs to `data/paper_bets.csv`.
    About 10 minutes before each faceoff it saves Fortuna's closing prices.
 2. **On an alert:** open Sazkabet (and Betano if the player is listed), copy the points market, then run
-   `py -m nhlmodel paste TEAM`. That logs Sazkabet/Betano PICKs too.
-3. **Closing price for Sazkabet/Betano picks:** copy and `paste` the same market again shortly
+   leave `py -m nhlmodel paste --watch` open and just Ctrl+A, Ctrl+C. That logs Sazkabet/Chance PICKs too.
+3. **Closing price for Sazkabet/Chance picks:** copy the same market again shortly
    before faceoff. Without that, those picks get a result but no CLV.
 4. **Next day:**
    ```powershell

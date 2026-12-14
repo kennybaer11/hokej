@@ -3,7 +3,8 @@
 - Fortuna: read automatically with a headless browser (public pages, no login). robots.txt asks
   for a 20 s crawl delay, which the reader keeps between page loads.
 - Sazkabet (Allwyn) and Betano block automated browsers, so their prices come from the clipboard:
-  copy the points market on the match page, then run `py -m nhlmodel paste <TEAM>`.
+  copy the points market on the match page, then run `py -m nhlmodel paste` (or leave
+  `py -m nhlmodel paste --watch` running: every copy is evaluated automatically).
 
 All parsers return {player name: [{book, point, over, under}]} - the same shape as odds.offers(),
 so edges.evaluate() works on any mix of sources. 'over 0.5' = 1+ point, 'over 1.5' = 2+ points.
@@ -151,6 +152,45 @@ def parse_any(text):
     if "Hráč získá kanadský bod" in text:
         return "fortuna", parse_fortuna(text)
     return None, {}
+
+
+def clipboard_seq():
+    """Windows clipboard change counter (cheap to poll); None off Windows."""
+    try:
+        import ctypes
+        return ctypes.windll.user32.GetClipboardSequenceNumber()
+    except Exception:
+        return None
+
+
+def clipboard_text():
+    """Clipboard text via the Win32 API (no PowerShell start-up); falls back to clipboard()."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u, k = ctypes.windll.user32, ctypes.windll.kernel32
+        u.GetClipboardData.restype = wintypes.HANDLE
+        k.GlobalLock.restype = ctypes.c_void_p
+        k.GlobalLock.argtypes = k.GlobalUnlock.argtypes = [wintypes.HANDLE]
+        for _ in range(10):  # the copying app may still hold the clipboard
+            if u.OpenClipboard(None):
+                break
+            time.sleep(0.05)
+        else:
+            return ""
+        try:
+            h = u.GetClipboardData(13)  # CF_UNICODETEXT
+            if not h:
+                return ""
+            ptr = k.GlobalLock(h)
+            try:
+                return ctypes.wstring_at(ptr) if ptr else ""
+            finally:
+                k.GlobalUnlock(h)
+        finally:
+            u.CloseClipboard()
+    except Exception:
+        return clipboard()
 
 
 def clipboard():
