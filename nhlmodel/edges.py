@@ -1,0 +1,124 @@
+"""Model vs bookmaker prices for player points props.
+
+For each player offered: P(points > line) from the model's Poisson mean, expected value at every
+book's price, the best price, and the market's own no-vig probability (median across books that
+quote both sides), for comparison.
+"""
+import csv
+import math
+from datetime import datetime
+from statistics import median
+
+from .api import DATA
+from .model import american
+
+PAPER = DATA / "paper_bets.csv"
+PAPER_FIELDS = ["logged_at", "event_id", "commence", "team", "opp", "player", "player_id", "market", "side",
+                "point", "book", "price", "model_p", "market_p", "ev", "reason", "lines_updated"]
+
+
+def p_over(lam, point):
+    k = math.floor(point) + 1  # over 0.5 -> 1+, over 1.5 -> 2+
+    return 1 - sum(math.exp(-lam) * lam ** i / math.factorial(i) for i in range(k))
+
+
+def evaluate(model, proj_rows, offer_map, teams):
+    """proj_rows: output of Model.project_lineup (both teams). Returns one row per player/line/side."""
+    by_id = {r["id"]: r for r in proj_rows}
+    out = []
+    for name, lines in offer_map.items():
+        pid = _match(model, name, teams)
+        r = by_id.get(pid)
+        if r is None:
+            continue
+        lam = r["lines"]["lam"]
+        for point in sorted({d["point"] for d in lines}):
+            ls = [d for d in lines if d["point"] == point]
+            po = p_over(lam, point)
+            two_way = [(1 / d["over"]) / (1 / d["over"] + 1 / d["under"]) for d in ls if d["over"] and d["under"]]
+            mkt = median(two_way) if two_way else None
+            for side, p in (("over", po), ("under", 1 - po)):
+                quotes = [d for d in ls if d[side]]
+                if not quotes:
+                    continue
+                best = max(quotes, key=lambda d: d[side])
+                out.append({
+                    "player": r["name"], "player_id": pid, "team": model.info[pid]["team"], "slot": r["slot"],
+                    "pp": r["pp"], "point": point, "side": side, "model_p": p,
+                    "market_p": (mkt if side == "over" else 1 - mkt) if mkt is not None else None,
+                    "book": best["book"], "price": best[side], "ev": p * best[side] - 1,
+                    "n_books": len(quotes), "role_diff": r["lines"]["p1"] - r["base"]["p1"],
+                })
+    return sorted(out, key=lambda x: -x["ev"])
+
+
+_cache = {}
+
+
+def _match(model, name, teams):
+    key = (name, tuple(teams))
+    if key not in _cache:
+        pid = None
+        for attempt in (name, name.split(" ", 1)[-1], name.split()[-1]):
+            for t in teams:
+                try:
+                    pid = model.find(attempt, t)
+                    break
+                except KeyError:
+                    pass
+            if pid:
+                break
+        _cache[key] = pid
+    return _cache[key]
+
+
+def format_rows(rows, min_ev=None, limit=None):
+    if min_ev is not None:
+        rows = [r for r in rows if r["ev"] >= min_ev]
+    rows = rows[:limit] if limit else rows
+    head = (f"{'player':22} {'tm':3} {'role':8} {'bet':10} {'model':>6} {'mkt':>6} {'best':>6} {'(US)':>5} "
+            f"{'book':12} {'EV':>6} {'role':>6}")
+    lines = [head]
+    for r in rows:
+        mkt = f"{r['market_p']:.3f}" if r["market_p"] is not None else "  -  "
+        lines.append(f"{r['player'][:22]:22} {r['team']:3} {r['slot'] + '/' + r['pp']:8} "
+                     f"{r['side'] + ' ' + str(r['point']):10} {r['model_p']:6.3f} {mkt:>6} {r['price']:6.2f} "
+                     f"{american(1 / r['price']) if r['price'] > 1 else '':>+5} {r['book'][:12]:12} "
+                     f"{r['ev']:+6.1%} {r['role_diff']:+6.3f}" + ("  PICK" if is_pick(r, 0.03) else ""))
+    return "\n".join(lines)
+
+
+MIN_ROLE = 0.02  # a pick must be backed by a role change in the same direction (the strategy's thesis)
+
+
+def is_pick(r, min_ev, min_role=MIN_ROLE):
+    """+EV *and* the player's role moved the bet's way (promotion -> over, demotion -> under).
+    Big model-vs-market gaps without a role change are usually model blind spots (trades, injuries)."""
+    backed = r["role_diff"] >= min_role if r["side"] == "over" else r["role_diff"] <= -min_role
+    return r["ev"] >= min_ev and backed
+
+
+def log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
+    """Append new picks (see is_pick) to data/paper_bets.csv (once per event/player/side/line)."""
+    seen = set()
+    if PAPER.exists():
+        with open(PAPER, encoding="utf-8", newline="") as f:
+            seen = {(x["event_id"], x["player_id"], x["side"], x["point"]) for x in csv.DictReader(f)}
+    new = [r for r in rows if is_pick(r, min_ev) and r["team"] == team
+           and (event["id"], str(r["player_id"]), r["side"], str(r["point"])) not in seen]
+    if not new:
+        return 0
+    write_head = not PAPER.exists()
+    with open(PAPER, "a", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, PAPER_FIELDS)
+        if write_head:
+            w.writeheader()
+        for r in new:
+            w.writerow({"logged_at": datetime.now().isoformat(timespec="seconds"), "event_id": event["id"],
+                        "commence": event["commence_time"], "team": team, "opp": opp, "player": r["player"],
+                        "player_id": r["player_id"], "market": "player_points", "side": r["side"],
+                        "point": r["point"], "book": r["book"], "price": r["price"],
+                        "model_p": round(r["model_p"], 4),
+                        "market_p": round(r["market_p"], 4) if r["market_p"] is not None else "",
+                        "ev": round(r["ev"], 4), "reason": reason, "lines_updated": lines_updated or ""})
+    return len(new)

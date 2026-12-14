@@ -1,0 +1,55 @@
+{
+  "team": "EDM",
+  "opp": "BUF",
+  "forwards": [
+    [
+      "Leon Draisaitl",
+      "Connor McDavid",
+      "Vasily Podkolzin"
+    ],
+    [
+      "Ryan Nugent-Hopkins",
+      "Kasperi Kapanen",
+      "Colton Dach"
+    ],
+    [
+      "Jason Dickinson",
+      "Mathieu Joseph",
+      "Alex Formenton"
+    ],
+    [
+      "Trent Frederic",
+      "Max Jones",
+      "Owen Michaels"
+    ]
+  ],
+  "defense": [
+    [
+      "Mattias Ekholm",
+      "Evan Bouchard"
+    ],
+    [
+      "Connor Murphy",
+      "Ryan Shea"
+    ],
+    [
+      "Ty Emberson",
+      "Shakir Mukhamadullin"
+    ]
+  ],
+  "pp1": [
+    "Ryan Nugent-Hopkins",
+    "Leon Draisaitl",
+    "Kasperi Kapanen",
+    "Connor McDavid",
+    "Evan Bouchard"
+  ],
+  "pp2": [
+    "Mattias Ekholm",
+    "Ryan Shea",
+    "Trent Frederic",
+    "Vasily Podkolzin",
+    "Colton Dach"
+  ],
+  "_from_game": "2026-12-12 EDM@OTT (2026020520)"
+}

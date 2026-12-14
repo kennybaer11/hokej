@@ -1,0 +1,216 @@
+# NHL player points: line-change model
+
+Step 1 of the line-change betting project: a data pipeline and a points projection model that responds
+to lineup changes (line slot, linemates, PP1/PP2). Python 3, standard library only. Run it with `py`.
+
+## Commands
+
+```powershell
+py -m nhlmodel update                       # download/process new completed games (last + current season)
+py -m nhlmodel lines EDM --opp BUF --out edm.json   # lines EDM used last game -> editable lineup file
+py -m nhlmodel project edm.json             # projections for that lineup
+py -m nhlmodel backtest --start 2026-11-01  # walk-forward test of the model
+```
+
+Workflow when line rushes come out: run `lines` for the team, edit the JSON to match the reported
+lines and PP units, then run `project`. Rows marked `<<` are players whose role change moves their
+P(1+ point) by at least 5 percentage points versus their recent usage. Compare the `fair` odds column
+with the book's price.
+
+## Line-news watcher (step 2)
+
+```powershell
+py -m nhlmodel watch                 # game day: poll every 2 min until each game starts
+py -m nhlmodel news EDM              # one-off: today's reported lines vs last game, projected
+```
+
+- Source: Daily Faceoff team line-combination pages, read as public HTML. robots.txt allows these
+  pages and disallows only `/api/`. Each report carries the original source, usually a beat writer's
+  tweet, plus a timestamp, the projected starting goalie and injuries.
+- Each team's first report of the day is compared with the lines it **actually used in its last game**,
+  which are what morning prop prices are usually built on. Later reports are compared with the
+  previous report.
+- A "change" means new linemates, a PP-unit change, or a player in or out of the lineup. Renumbering an
+  unchanged line is ignored. Lines are ranked by their players' recent ice time, because
+  sources number lines inconsistently.
+- Alerts go to the console, `data/alerts.log` and a Windows notification. To get them on your
+  phone too, set `HOKEJ_TELEGRAM_TOKEN` and `HOKEJ_TELEGRAM_CHAT` (your own Telegram bot).
+- Snapshots are stored in `data/lines/<date>/<TEAM>.json`.
+- Latency: Daily Faceoff usually posts a few minutes after the beat writer tweets. Reading X directly
+  would be faster but needs a paid X API plan.
+
+## Czech bookmaker prices
+
+| Book | Market | How it gets in |
+|---|---|---|
+| Fortuna | "Hráč získá kanadský bod" (1+), "2 a více" (2+); all players; ~13% margin | **automatic**: headless browser, public pages, no login, 20 s between page loads (robots.txt) |
+| Sazkabet (Allwyn) | "Kanadské body" tab: yes / no / 2+; all players; ~9% margin | **clipboard**: the site blocks automated browsers |
+| Betano | "Body více než/méně než" O/U; ~15 top players; ~7.5% margin | **clipboard**: the site blocks automated browsers |
+
+```powershell
+py -m nhlmodel edges --team EDM      # Fortuna (automatic) + Odds API if a key is present
+py -m nhlmodel paste EDM             # after copying a Sazkabet/Betano/Fortuna points market
+```
+
+To copy from Sazkabet, open the match, click the **Kanadské body** tab, select the whole market area
+with the mouse, then Ctrl+C. For Betano, open **Body více než/méně než** and click **ZOBRAZIT VŠE**
+first. The bookmaker is detected from the text. Every price read is saved to `data/odds/<date>/`.
+
+Setup: `py -m pip install playwright` and `py -m playwright install chromium`, both already done on this PC.
+The watcher reads Fortuna on line-change alerts and again about 10 minutes before faceoff (closing
+price). Turn it off with `--no-fortuna`.
+
+**PICK** = EV ≥ 3% **and** the player's role change points the same way (promotion → over,
+demotion → under). Only picks go to `data/paper_bets.csv`. Big model-vs-market gaps without a role
+change are usually model blind spots, such as a recent trade (e.g. Larkin DET→MTL) or injury news.
+
+## Running in the background
+
+`py -m nhlmodel watch --forever` watches one NHL day after another. Days use US Eastern time, so
+games at 01:00–04:00 CET still count as the same day. After the last faceoff of a day it settles
+finished paper picks, then sleeps until 06:00 ET (12:00 CET). Output goes to `data/watch.log`.
+Only one copy can run at a time; a second one exits right away. The Windows scheduled task
+**Hokej NHL watcher** starts it 1 minute after each login. Remove it in Task Scheduler, or with
+`Unregister-ScheduledTask -TaskName 'Hokej NHL watcher'`. To start it by hand, hidden:
+
+```powershell
+Start-Process "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\pythonw.exe" -ArgumentList "-m","nhlmodel","watch","--forever" -WorkingDirectory "C:\Users\kenny\hokej" -WindowStyle Hidden
+```
+
+To stop it:
+
+```powershell
+Get-CimInstance Win32_Process -Filter "name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*nhlmodel*' } | ForEach-Object { Stop-Process -Id $_.ProcessId }
+```
+
+## Telegram and betken.cz
+
+Telegram messages use the same bot and chat as the football, tennis and CS2 tips, with 🏒 in front.
+The watcher sends one when a line change moves a player's role by at least 2 points (or produces a
+paper pick). For each such player it shows the **"worth it from"** price: the lowest decimal odds
+with at least 3% value on the side the change favours. Compare that with Sazkabet or Betano on the
+phone. `py -m nhlmodel telegram-test` sends a test message.
+
+Paper picks are mirrored into the betken.cz database (`hockey.tip`) and shown at
+https://betken.cz/hockey (Tips / Results). The page code is in the posession repository
+(`app.py` `_hockey_page`, `templates/hockey.html`). Publishing happens automatically after a
+pick is logged, after `paste` and after the daily settlement. `py -m nhlmodel publish` does it by hand.
+
+Both read `DATABASE_URL`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` from environment variables or
+from `C:\Users\kenny\posession\scraper\.env` (`nhlmodel/config.py`). This repository holds no secrets.
+
+## Paper trading (step 4)
+
+Run it for 4–6 weeks before betting real money. Daily routine:
+
+1. **Evening (before ~01:00):** start the watcher and leave it running through the last faceoff.
+   ```powershell
+   py -m nhlmodel watch
+   ```
+   On a line change it reads Fortuna, shows a toast, and logs PICKs to `data/paper_bets.csv`.
+   About 10 minutes before each faceoff it saves Fortuna's closing prices.
+2. **On an alert:** open Sazkabet (and Betano if the player is listed), copy the points market, then run
+   `py -m nhlmodel paste TEAM`. That logs Sazkabet/Betano PICKs too.
+3. **Closing price for Sazkabet/Betano picks:** copy and `paste` the same market again shortly
+   before faceoff. Without that, those picks get a result but no CLV.
+4. **Next day:**
+   ```powershell
+   py -m nhlmodel results
+   ```
+   It downloads finished games, settles every pick (overtime counts, shootout doesn't, a player who
+   didn't play = void), and writes `data/paper_results.csv`.
+
+What the report means:
+- **CLV** = your price ÷ closing price − 1, at the same book. The closing price is the last snapshot
+  after the pick and before faceoff. This is the main verdict: after 50–100 picks, an average CLV
+  clearly above 0 with most picks beating the close means the line-change edge is real.
+- **EV at no-vig close** (only where the book quotes both sides, e.g. Sazkabet yes/no, Betano O/U): your
+  price against the margin-free closing probability. This is the best estimate of your true edge.
+- **ROI** with a 95% range. With prices around 2–5 it takes hundreds of picks before ROI says
+  much, so judge by CLV first.
+
+## Bookmaker odds via The Odds API (optional, US books)
+
+Needs a key from [The Odds API](https://the-odds-api.com). Save it in `odds_api_key.txt` in this
+folder, or set the `HOKEJ_ODDS_API_KEY` environment variable.
+
+```powershell
+py -m nhlmodel edges                 # price-check every game today (1 credit per game)
+py -m nhlmodel edges --team EDM      # one game only
+py -m nhlmodel watch --min-ev 0.03   # watcher + odds on line changes + closing snapshots
+```
+
+- Market: `player_points` (over/under 0.5, 1.5, ...). The model's P(over) comes from its Poisson mean.
+- `mkt` is the books' own no-vig probability (median across books quoting both sides). When the
+  model and the market disagree a lot, the model is often wrong, e.g. on injury news it doesn't know.
+- Credits are used only by the watcher: once per line-change alert (for that game) and once per
+  game about 10 minutes before faceoff (the closing price, for CLV). With 10 games a day, expect
+  around 20–40 credits.
+- Every response is saved to `data/odds/<date>/`. Picks at or above `--min-ev` go to
+  `data/paper_bets.csv` (once per game/player/side/line) for the step 4 paper trading.
+- Coverage: per the API docs, NHL player props come mostly from **US bookmakers**.
+
+## Lineup file
+
+```json
+{
+  "team": "EDM", "opp": "BUF",
+  "forwards": [["Connor McDavid", "Zach Hyman", "Ryan Nugent-Hopkins"], ["...", "...", "..."]],
+  "defense":  [["Mattias Ekholm", "Evan Bouchard"], ["...", "..."]],
+  "pp1": ["Connor McDavid", "Leon Draisaitl", "..."],
+  "pp2": ["..."]
+}
+```
+Names can be full names, unique last names (within the team), or NHL player IDs. Accents are optional.
+
+## Model
+
+Expected points = λ_EV + λ_PP + λ_other, then P(1+) = 1 − e^(−λ) (Poisson).
+
+- **λ_EV** = 5v5 TOI for the line slot × line's on-ice GF/60 (mean of linemates) × player's share of on-ice goals he gets a point on (IPP) × opponent 5v5 GA factor
+- **λ_PP** = PP TOI for PP1/PP2 × unit's on-ice PP GF/60 × PP IPP × opponent PK factor
+- **λ_other**: OT, 4v4, empty-net and shorthanded points
+
+Every rate is shrunk toward the league average for the position and recency-weighted (half-life 120
+days for rates, 21 days for TOI). Slot TOI shares (L1–L4, D1–D3, PP1/PP2) are league averages measured
+from the data. Shrinkage constants are at the top of `nhlmodel/model.py`.
+
+## Data
+
+- Play-by-play: `api-web.nhle.com/v1/gamecenter/{id}/play-by-play`
+- Shifts: `api.nhle.com/stats/rest/en/shiftcharts`; when that is empty, the HTML TOI reports on nhl.com
+- Raw responses are cached in `data/raw/`, and processed games are stored in `data/processed/{game_id}.json`
+
+Processing has been checked against the official boxscore: points and TOI match exactly.
+
+## Backtest (walk-forward, P(1+ point))
+
+Holdout: 2026-01-05 to 2026-03-31, last season. The parameters were tuned on Nov–Dec 2026, so this period is out of sample.
+
+| | log loss, all (n=18,446) | log loss, line-change spots (n=964) |
+|---|---|---|
+| naive (pts/game) | 0.6182 | 0.6690 |
+| model, own recent role | 0.5971 | 0.6475 |
+| model + lineup | **0.5960** | **0.6366** |
+
+Line-change spots:
+
+| | base | with lineup | actual |
+|---|---|---|---|
+| promoted | 0.329 | 0.397 | **0.394** |
+| demoted | 0.454 | 0.390 | **0.368** |
+
+The raw lineup effect overshoots by about 2×, so `LINE_WEIGHT = 0.5` trusts half of it.
+
+Calibration: the raw model was too compressed. Depth players were about 3 points too high and stars too low.
+It is corrected with λ_cal = 1.12 · λ^1.2, fitted on Jan–Mar 2026 and checked on Nov–Dec 2026. On
+the check period every probability bucket is within 1–2 points, and the 2+ points rate matches
+(9.4% predicted vs 9.5% actual).
+Caveat: the backtest takes lines from the shift data of the same game, which approximates knowing the
+line rushes before the game but isn't identical to it.
+
+## Not in the model yet
+
+- Starting goalie (the opponent factor is team-level)
+- Home ice, back-to-backs, team-specific slot TOI
+- Live odds (step 3) and the line-news feed (step 2)

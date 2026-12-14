@@ -1,0 +1,183 @@
+"""CLI:  py -m nhlmodel {update,lines,project,backtest} ..."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import backtest, ingest
+from .model import Model, lineup_from_game
+from .report import table
+from . import books, settle
+from .watch import Watcher, paste, scan
+
+
+def cmd_update(a):
+    cur = ingest.current_season()
+    prev = f"{int(cur[:4]) - 1}{cur[:4]}"
+    ingest.update(a.seasons or [prev, cur], workers=a.workers)
+
+
+def cmd_lines(a):
+    games = [g for g in ingest.load_games() if a.team in (g["home"], g["away"])]
+    if not games:
+        sys.exit(f"no games for {a.team}")
+    g = games[-1]
+    lu = lineup_from_game(g, a.team)
+    lu["_from_game"] = f'{g["date"]} {g["away"]}@{g["home"]} ({g["game_id"]})'
+    if a.opp:
+        lu["opp"] = a.opp
+    text = json.dumps(lu, indent=2, ensure_ascii=False)
+    if a.out:
+        Path(a.out).write_text(text, encoding="utf-8")
+        print(f"wrote {a.out} (lines from {lu['_from_game']}) - edit it, then run: py -m nhlmodel project {a.out}")
+    else:
+        print(text)
+
+
+def cmd_project(a):
+    lu = json.loads(Path(a.lineup).read_text(encoding="utf-8"))
+    m = Model(ingest.load_games())
+    print(f'{lu["team"]} vs {lu["opp"]}   (model fit through {m.ref})')
+    print(table(m.project_lineup(lu)))
+    print(LEGEND)
+
+
+LEGEND = ("\nbase = projection from the player's own recent role; diff = effect of this lineup."
+          "\nfair = no-vig American odds for 1+ point.  << marks role changes worth checking against the book.")
+
+
+def cmd_news(a):
+    w = Watcher(update=not a.no_update, fortuna=False)
+    team = a.team.upper()
+    if team not in w.teams:
+        sys.exit(f"{team} has no game on {w.day}")
+    print(w.check(team, force=True, manual=True))
+    print(LEGEND)
+
+
+EDGE_LEGEND = ("\nbet: over 0.5 = 1+ point, under 0.5 = no point, over 1.5 = 2+ points."
+               "\nmodel = model P(bet wins); mkt = book's no-vig P (only where both sides are quoted);"
+               "\nbest = best decimal price and its book; EV = model x price - 1; PICK = EV >= 3% and backed by a role change;"
+               "\nrole = P(1+) change from today's lines vs the player's recent role.")
+
+
+def cmd_watch(a):
+    if a.forever:
+        from .watch import file_logger, forever
+        forever(interval=a.interval, min_ev=a.min_ev, fortuna=not a.no_fortuna, log=file_logger())
+        return
+    w = Watcher(day=a.day, threshold=a.threshold, update=not a.no_update, min_ev=a.min_ev, regions=a.regions,
+                fortuna=not a.no_fortuna)
+    try:
+        w.run(interval=a.interval, once=a.once)
+    finally:
+        w.close()
+
+
+def cmd_edges(a):
+    w = Watcher(update=not a.no_update, regions=a.regions, fortuna=not a.no_fortuna)
+    try:
+        scan(w, min_ev=a.min_ev, limit=a.limit, teams=[t.upper() for t in a.team] if a.team else None)
+    finally:
+        w.close()
+    print(EDGE_LEGEND)
+
+
+def cmd_paste(a):
+    text = Path(a.file).read_text(encoding="utf-8") if a.file else books.clipboard()
+    w = Watcher(update=False, fortuna=False)
+    print(paste(w, a.team.upper(), text, min_ev=a.min_ev, log_picks=not a.no_log))
+    print(EDGE_LEGEND)
+
+
+def cmd_results(a):
+    if not a.no_update:
+        ingest.update([ingest.current_season()], log=lambda *x: None)
+    rows = settle.settle()
+    settle.report(rows)
+    if rows:
+        print(f"\nDetails: {settle.RESULTS}")
+        from . import publish
+        publish.safe_push()
+
+
+def cmd_publish(a):
+    from . import publish
+    publish.push()
+
+
+def cmd_telegram_test(a):
+    from .report import telegram
+    ok = telegram("🏒 <b>Hockey alerts are connected.</b>\nLine changes with a role move and paper picks "
+                  "will arrive here.")
+    print("Telegram message sent." if ok else "Telegram message NOT sent - see above.")
+
+
+def cmd_backtest(a):
+    games = ingest.load_games()
+    recs = backtest.run(games, a.start, a.end or "9999-12-31")
+    backtest.report(recs)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="nhlmodel")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("update", help="download + process completed games")
+    p.add_argument("--seasons", nargs="*", help="e.g. 20252026 20262027 (default: previous + current)")
+    p.add_argument("--workers", type=int, default=4)
+    p.set_defaults(f=cmd_update)
+    p = sub.add_parser("lines", help="lines a team used in its last game, as an editable lineup JSON")
+    p.add_argument("team")
+    p.add_argument("--opp")
+    p.add_argument("--out")
+    p.set_defaults(f=cmd_lines)
+    p = sub.add_parser("project", help="project points for a lineup JSON")
+    p.add_argument("lineup")
+    p.set_defaults(f=cmd_project)
+    p = sub.add_parser("news", help="today's reported lines for one team vs its last game, projected")
+    p.add_argument("team")
+    p.add_argument("--no-update", action="store_true")
+    p.set_defaults(f=cmd_news)
+    p = sub.add_parser("watch", help="poll reported lines for today's games and alert on changes")
+    p.add_argument("--interval", type=int, default=120, help="seconds between polling rounds")
+    p.add_argument("--threshold", type=float, default=0.05, help="flag P(1+) moves at least this big")
+    p.add_argument("--day", help="YYYY-MM-DD NHL date (default: today in US Eastern time)")
+    p.add_argument("--once", action="store_true", help="one polling round, then exit")
+    p.add_argument("--no-update", action="store_true", help="skip downloading new games first")
+    p.add_argument("--min-ev", type=float, default=0.03, help="log/alert picks with at least this EV")
+    p.add_argument("--regions", default="us", help="Odds API regions, e.g. us or us,eu (cost x regions)")
+    p.add_argument("--no-fortuna", action="store_true", help="don't read Fortuna prices")
+    p.add_argument("--forever", action="store_true",
+                   help="keep watching day after day (log in data/watch.log); used by the Windows auto-start")
+    p.set_defaults(f=cmd_watch)
+    p = sub.add_parser("edges", help="price-check today's games: model vs bookmaker player-points prices")
+    p.add_argument("--team", nargs="*", help="only games of these teams")
+    p.add_argument("--min-ev", type=float, default=0.0)
+    p.add_argument("--limit", type=int, default=15)
+    p.add_argument("--regions", default="us")
+    p.add_argument("--no-fortuna", action="store_true")
+    p.add_argument("--no-update", action="store_true")
+    p.set_defaults(f=cmd_edges)
+    p = sub.add_parser("paste", help="evaluate a points market copied from Sazkabet / Betano / Fortuna")
+    p.add_argument("team", help="either team of the game, e.g. EDM")
+    p.add_argument("--file", help="read the copied text from a file instead of the clipboard")
+    p.add_argument("--min-ev", type=float, default=0.03)
+    p.add_argument("--no-log", action="store_true", help="don't log picks to paper_bets.csv")
+    p.set_defaults(f=cmd_paste)
+    p = sub.add_parser("results", help="settle paper picks and report ROI and closing line value")
+    p.add_argument("--no-update", action="store_true", help="skip downloading finished games first")
+    p.set_defaults(f=cmd_results)
+    p = sub.add_parser("publish", help="copy paper picks to betken.cz's database (hockey.tip)")
+    p.set_defaults(f=cmd_publish)
+    p = sub.add_parser("telegram-test", help="send one test message to the Telegram chat")
+    p.set_defaults(f=cmd_telegram_test)
+    p = sub.add_parser("backtest", help="walk-forward backtest")
+    p.add_argument("--start", required=True)
+    p.add_argument("--end")
+    p.set_defaults(f=cmd_backtest)
+    a = ap.parse_args(argv)
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

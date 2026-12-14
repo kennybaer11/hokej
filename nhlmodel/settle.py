@@ -1,0 +1,201 @@
+"""Step 4: settle paper picks and measure closing line value (CLV).
+
+For every row in data/paper_bets.csv:
+  - result: player's points in the game, from the processed NHL data (includes overtime, like the
+    Czech books' 'včetně prodloužení' markets). Player didn't play -> void (books refund).
+  - closing price: the same book's last saved price before faceoff that was taken after the pick
+    (watcher 'closing' snapshot, or a later `paste`). CLV = pick price / closing price - 1.
+    If the closing market quotes both sides, the no-vig closing probability also gives
+    'EV at close' = pick price x p_close - 1, the best single estimate of a pick's true edge.
+Flat 1-unit stakes. Output: data/paper_results.csv and a printed summary.
+"""
+import csv
+import json
+import math
+import unicodedata
+from datetime import datetime, timedelta
+
+from .api import DATA, PROCESSED
+from .odds import offers as odds_api_offers
+
+PAPER = DATA / "paper_bets.csv"
+RESULTS = DATA / "paper_results.csv"
+ODDS_DIR = DATA / "odds"
+
+
+def _norm(s):
+    return " ".join(unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower().replace(".", " ").split())
+
+
+def _ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def _local_ts(s):
+    """logged_at is local naive time; make it comparable with UTC snapshot times."""
+    t = datetime.fromisoformat(s)
+    return t.astimezone() if t.tzinfo is None else t
+
+
+# ---------------- results ----------------
+def _find_game(row, games_index):
+    eid = row["event_id"]
+    if eid.startswith("nhl-"):
+        return eid[4:]
+    # Odds API pick: match by teams and date (NHL dates are US-local, commence is UTC).
+    c = _ts(row["commence"]).date()
+    for d in (c, c - timedelta(days=1)):
+        gid = games_index.get((d.isoformat(), frozenset((row["team"], row["opp"]))))
+        if gid:
+            return gid
+    return None
+
+
+def _games_index():
+    idx = {}
+    for p in PROCESSED.glob("*.json"):
+        g = json.loads(p.read_text(encoding="utf-8"))
+        idx[(g["date"], frozenset((g["home"], g["away"])))] = str(g["game_id"])
+    return idx
+
+
+def result(row, games_index):
+    """('win'|'loss'|'void'|'pending', points or None)"""
+    gid = _find_game(row, games_index)
+    path = PROCESSED / f"{gid}.json" if gid else None
+    if not path or not path.exists():
+        return "pending", None
+    g = json.loads(path.read_text(encoding="utf-8"))
+    pl = next((p for p in g["players"] if str(p["id"]) == str(row["player_id"])), None)
+    if pl is None:
+        return "void", None
+    pts, point = pl["pts"], float(row["point"])
+    won = pts > point if row["side"] == "over" else pts < point
+    return ("win" if won else "loss"), pts
+
+
+# ---------------- closing prices ----------------
+def _snapshots(team, opp):
+    out = []
+    for a, h in ((team, opp), (opp, team)):
+        for p in ODDS_DIR.glob(f"*/{a}@{h}_*.json"):
+            try:
+                js = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if "offers" in js:  # Czech books (books.save_snapshot)
+                out.append((_ts(js["fetched"]), js["book"], js["offers"], p.name))
+            elif "bookmakers" in js:  # Odds API: one entry per bookmaker
+                m = odds_api_offers(js)
+                for bk in {d["book"] for lst in m.values() for d in lst}:
+                    sub = {n: [d for d in lst if d["book"] == bk] for n, lst in m.items()}
+                    out.append((_ts(js["_fetched"]), bk, {n: v for n, v in sub.items() if v}, p.name))
+    return out
+
+
+def _quote(offer_map, player, point):
+    n = _norm(player)
+    names = list(offer_map)
+    hit = [k for k in names if _norm(k) == n]
+    if not hit:
+        last = n.split(" ", 1)[-1]
+        hit = [k for k in names if _norm(k).split(" ", 1)[-1] == last or _norm(k).endswith(" " + last)]
+    if len(hit) != 1:
+        return None
+    return next((d for d in offer_map[hit[0]] if float(d["point"]) == float(point)), None)
+
+
+def closing(row, snaps):
+    """(closing quote dict, snapshot file) for the pick's book, or (None, None)."""
+    start, picked = _ts(row["commence"]), _local_ts(row["logged_at"])
+    cands = sorted((s for s in snaps if s[1] == row["book"] and picked < s[0] <= start), key=lambda s: s[0])
+    for when, _, offer_map, name in reversed(cands):
+        q = _quote(offer_map, row["player"], row["point"])
+        if q and q.get(row["side"]):
+            return q, name
+    return None, None
+
+
+# ---------------- settle + report ----------------
+FIELDS_OUT = ["status", "pts", "profit", "close_price", "clv", "close_p_novig", "ev_at_close", "close_file"]
+
+
+def settle():
+    if not PAPER.exists():
+        return []
+    with open(PAPER, encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    idx, snap_cache, out = _games_index(), {}, []
+    for r in rows:
+        status, pts = result(r, idx)
+        price = float(r["price"])
+        r["status"], r["pts"] = status, "" if pts is None else pts
+        r["profit"] = {"win": price - 1, "loss": -1.0, "void": 0.0}.get(status, "")
+        key = frozenset((r["team"], r["opp"]))
+        if key not in snap_cache:
+            snap_cache[key] = _snapshots(r["team"], r["opp"])
+        q, fname = closing(r, snap_cache[key])
+        r["close_price"] = r["clv"] = r["close_p_novig"] = r["ev_at_close"] = r["close_file"] = ""
+        if q:
+            cp = q[r["side"]]
+            r["close_price"], r["clv"], r["close_file"] = cp, price / cp - 1, fname
+            if q.get("over") and q.get("under"):
+                po = (1 / q["over"]) / (1 / q["over"] + 1 / q["under"])
+                pc = po if r["side"] == "over" else 1 - po
+                r["close_p_novig"], r["ev_at_close"] = pc, price * pc - 1
+        out.append(r)
+    with open(RESULTS, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, list(rows[0].keys()) if rows else FIELDS_OUT)
+        w.writeheader()
+        w.writerows(out)
+    return out
+
+
+def _mean(xs):
+    return sum(xs) / len(xs) if xs else float("nan")
+
+
+def report(rows, log=print):
+    if not rows:
+        log(f"No paper picks yet ({PAPER} does not exist). Run the watcher on game days.")
+        return
+    done = [r for r in rows if r["status"] in ("win", "loss")]
+    pend = [r for r in rows if r["status"] == "pending"]
+    void = [r for r in rows if r["status"] == "void"]
+    log(f"Paper picks: {len(rows)}   settled {len(done)}   pending {len(pend)}   void {len(void)}")
+
+    def block(title, rs):
+        if not rs:
+            return
+        wins = sum(r["status"] == "win" for r in rs)
+        prof = [float(r["profit"]) for r in rs]
+        roi = _mean(prof)
+        se = math.sqrt(sum((p - roi) ** 2 for p in prof) / max(len(prof) - 1, 1)) / math.sqrt(len(prof))
+        clv = [float(r["clv"]) for r in rs if r["clv"] != ""]
+        evc = [float(r["ev_at_close"]) for r in rs if r["ev_at_close"] != ""]
+        log(f"\n{title}  n={len(rs)}  W-L {wins}-{len(rs) - wins}  profit {sum(prof):+.2f}u  "
+            f"ROI {roi:+.1%}" + (f" (±{1.96 * se:.1%})" if len(rs) > 1 else ""))
+        log(f"  model expected: win rate {_mean([float(r['model_p']) for r in rs]):.3f} vs actual "
+            f"{wins / len(rs):.3f};  EV at pick {_mean([float(r['ev']) for r in rs]):+.1%}")
+        if clv:
+            log(f"  CLV (n={len(clv)}): mean {_mean(clv):+.1%}, beat the close {sum(c > 0 for c in clv) / len(clv):.0%}, "
+                f"same {sum(c == 0 for c in clv) / len(clv):.0%}"
+                + (f";  EV at no-vig close {_mean(evc):+.1%} (n={len(evc)})" if evc else ""))
+        else:
+            log("  CLV: no closing prices found (run the watcher through faceoff, or paste again before it)")
+
+    block("ALL SETTLED", done)
+    for key, label in (("book", "book"), ("side", "side")):
+        for v in sorted({r[key] for r in done}):
+            block(f"{label} = {v}", [r for r in done if r[key] == v])
+    log("\nLast picks:")
+    log(f"  {'date':10} {'player':20} {'bet':10} {'book':8} {'price':>5} {'model':>6} {'EV':>6} "
+        f"{'close':>5} {'CLV':>6} {'result':>7} {'pts':>3}")
+    for r in rows[-15:]:
+        clv = f"{float(r['clv']):+.1%}" if r["clv"] != "" else "-"
+        log(f"  {r['commence'][:10]:10} {r['player'][:20]:20} {r['side'] + ' ' + r['point']:10} {r['book'][:8]:8} "
+            f"{float(r['price']):5.2f} {float(r['model_p']):6.3f} {float(r['ev']):+6.1%} "
+            f"{r['close_price'] or '-':>5} {clv:>6} {r['status']:>7} {r['pts'] if r['pts'] != '' else '-':>3}")
+    log("\nHow to read it: CLV says whether you got better prices than the market settled on - it becomes"
+        "\nmeaningful after ~50-100 picks. ROI needs many hundreds of picks before it means much; the ± is a"
+        "\n95% interval.")
