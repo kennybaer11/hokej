@@ -372,13 +372,12 @@ def picks_text(rows, game, min_ev=0.03):
     e = html.escape
     out = []
     for r in rows:
-        opp = game["home"] if r["team"] == game["away"] else game["away"]
         bet = (f"{int(r['point'] + 0.5)}+ bod" if r["point"] < 1 else f"{int(r['point'] + 0.5)}+ body") \
             if r["side"] == "over" else "bez bodu"
         out.append(f"🏒 <b>{e(r['player'])}</b> {e(bet)} @ <b>{r['price']:.2f}</b> "
                    f"{BOOK_NAMES.get(r['book'], r['book'])}\n"
                    f"Vklad <b>{r.get('stake', 1)}/10</b> · EV {r['ev']:+.0%} · min {(1 + min_ev) / r['model_p']:.2f}\n"
-                   f"{e(r['team'])} vs {e(opp)} {_local(game['start'])}")
+                   f"{e(game['home'])} - {e(game['away'])} {_local(game['start'])}")
     return "\n\n".join(out)
 
 
