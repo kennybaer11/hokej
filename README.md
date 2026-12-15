@@ -90,10 +90,10 @@ Get-CimInstance Win32_Process -Filter "name='pythonw.exe'" | Where-Object { $_.C
 ## Telegram and betken.cz
 
 Telegram messages use the same bot and chat as the football, tennis and CS2 tips, with 🏒 in front.
-The watcher sends one when a line change moves a player's role by at least 2 points (or produces a
-paper pick). For each such player it shows the **"worth it from"** price: the lowest decimal odds
-with at least 3% value on the side the change favours. Compare that with Sazkabet or Betano on the
-phone. `py -m nhlmodel telegram-test` sends a test message.
+Only new paper picks are sent (from the watcher and from `paste`), one short block each: player,
+bet, price and book, game, EV, and **min**, the lowest price that still has 3% value (if the price
+has dropped, bet only at or above it). Line changes without a pick go to `data/alerts.log` only.
+`py -m nhlmodel telegram-test` sends a test message.
 
 Paper picks are mirrored into the betken.cz database (`hockey.tip`) and shown at
 https://betken.cz/hockey (Tips / Results). The page code is in the posession repository
@@ -111,7 +111,7 @@ Run it for 4–6 weeks before betting real money. Daily routine:
    ```powershell
    py -m nhlmodel watch
    ```
-   On a line change it reads Fortuna, sends a Telegram message, and logs PICKs to `data/paper_bets.csv`.
+   On a line change it reads Fortuna and Betano, logs PICKs to `data/paper_bets.csv` and sends them to Telegram.
    About 10 minutes before each faceoff it saves Fortuna's closing prices.
 2. **On an alert:** open Sazkabet (and Betano if the player is listed), copy the points market, then run
    leave `py -m nhlmodel paste --watch` open and just Ctrl+A, Ctrl+C. That logs Sazkabet/Chance PICKs too.

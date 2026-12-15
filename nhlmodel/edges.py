@@ -99,7 +99,8 @@ def is_pick(r, min_ev, min_role=MIN_ROLE):
 
 
 def log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
-    """Append new picks (see is_pick) to data/paper_bets.csv (once per event/player/side/line)."""
+    """Append new picks (see is_pick) to data/paper_bets.csv (once per event/player/side/line).
+    Returns the newly logged rows."""
     seen = set()
     if PAPER.exists():
         with open(PAPER, encoding="utf-8", newline="") as f:
@@ -107,7 +108,7 @@ def log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
     new = [r for r in rows if is_pick(r, min_ev) and r["team"] == team
            and (event["id"], str(r["player_id"]), r["side"], str(r["point"])) not in seen]
     if not new:
-        return 0
+        return []
     write_head = not PAPER.exists()
     with open(PAPER, "a", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, PAPER_FIELDS)
@@ -121,4 +122,4 @@ def log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
                         "model_p": round(r["model_p"], 4),
                         "market_p": round(r["market_p"], 4) if r["market_p"] is not None else "",
                         "ev": round(r["ev"], 4), "reason": reason, "lines_updated": lines_updated or ""})
-    return len(new)
+    return new

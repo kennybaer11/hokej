@@ -300,10 +300,12 @@ class Watcher:
                     lines.append("  no player-points prices for this team yet")
                 else:
                     lines += ["  " + x for x in edges.format_rows(team_rows, limit=8).splitlines()]
-                    n = edges.log_paper(team_rows, _event(game), team, opp,
-                                        "lines changed: " + " | ".join(changes)[:300], meta["updated"], self.min_ev)
+                    new = edges.log_paper(team_rows, _event(game), team, opp,
+                                          "lines changed: " + " | ".join(changes)[:300], meta["updated"], self.min_ev)
                     best = [r for r in team_rows if edges.is_pick(r, self.min_ev)]
+                    n = len(new)
                     if n:
+                        send_picks(new, game, self.min_ev, self.log)
                         lines.append(f"  -> {n} pick(s) with EV >= {self.min_ev:.0%} logged to {edges.PAPER.name}")
                         from . import publish
                         publish.safe_push(log=lambda m: lines.append("  " + m))
@@ -314,16 +316,7 @@ class Watcher:
         if changes and not manual:
             with open(ALERTS, "a", encoding="utf-8") as f:
                 f.write(text + "\n\n")
-            if best:
-                body = "; ".join(f"{r['player'].split(' ', 1)[-1]} {r['side']} {r['point']} @{r['price']:.2f} "
-                                 f"({r['book']}) EV {r['ev']:+.0%}" for r in best[:3])
-            else:
-                top = sorted(flagged, key=lambda r: -abs(r["lines"]["p1"] - r["base"]["p1"]))[:3]
-                body = "; ".join(f"{r['name'].split(' ', 1)[-1]} {r['lines']['p1']:.0%} "
-                                 f"({r['lines']['p1'] - r['base']['p1']:+.0%})" for r in top) or "; ".join(changes[:3])
-            msg = telegram_text(team, opp, game, changes, flagged, best, self.min_ev)
-            notify(f"{team} lines changed ({len(changes)})" + (" - +EV!" if best else ""), body, self.log,
-                   html_text=msg)
+            # Telegram gets only the picks (send_picks above); the full alert stays here.
         return text
 
     def pending(self):
@@ -371,6 +364,27 @@ class Watcher:
 
 
 BOOK_NAMES = {"sazka": "Sazkabet", "fortuna": "Fortuna", "betano": "Betano", "chance": "Chance"}
+
+
+def picks_text(rows, game, min_ev=0.03):
+    """Short Telegram message: one block per new paper pick."""
+    import html
+    e = html.escape
+    out = []
+    for r in rows:
+        opp = game["home"] if r["team"] == game["away"] else game["away"]
+        bet = (f"{int(r['point'] + 0.5)}+ bod" if r["point"] < 1 else f"{int(r['point'] + 0.5)}+ body") \
+            if r["side"] == "over" else "bez bodu"
+        out.append(f"🏒 <b>{e(r['player'])}</b> {e(bet)} @ <b>{r['price']:.2f}</b> "
+                   f"{BOOK_NAMES.get(r['book'], r['book'])}\n"
+                   f"{e(r['team'])} vs {e(opp)} {_local(game['start'])} · EV {r['ev']:+.0%} · "
+                   f"min {(1 + min_ev) / r['model_p']:.2f}")
+    return "\n\n".join(out)
+
+
+def send_picks(rows, game, min_ev=0.03, log=print):
+    from .report import telegram
+    telegram(picks_text(rows, game, min_ev), log)
 
 
 def telegram_text(team, opp, game, changes, flagged, best, min_ev=0.03):
@@ -463,8 +477,11 @@ def paste(w, team, text, min_ev=0.03, log_picks=True, log=print):
     if log_picks:
         n = 0
         for t in (game["home"], game["away"]):
-            n += edges.log_paper([r for r in rows if r["team"] == t], _event(game), t, w.teams[t][0],
-                                 f"manual paste ({book})", "", min_ev)
+            new = edges.log_paper([r for r in rows if r["team"] == t], _event(game), t, w.teams[t][0],
+                                  f"manual paste ({book})", "", min_ev)
+            n += len(new)
+            if new:
+                send_picks(new, game, min_ev, log)
         out.append(f"-> {n} pick(s) with EV >= {min_ev:.0%} logged to {edges.PAPER.name}")
         if n:
             from . import publish
