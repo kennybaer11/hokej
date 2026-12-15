@@ -50,9 +50,13 @@ py -m nhlmodel news EDM              # one-off: today's reported lines vs last g
 
 ```powershell
 py -m nhlmodel edges --team EDM      # Fortuna (automatic) + Odds API if a key is present
-py -m nhlmodel paste --watch         # leave open: every points market you copy is evaluated
+py -m nhlmodel paste --watch         # optional: the same with the full table in a window
 py -m nhlmodel paste                 # one-off: evaluate what is on the clipboard now
 ```
+
+The background watcher (`watch --forever`) checks every market you copy on this PC, with nothing
+to start: open the game on Sazkabet or Chance, press Ctrl+A, Ctrl+C, and any pick goes to Telegram.
+`data/watch.log` gets one line per copy. Turn it off with `--no-clipboard`.
 
 With `paste --watch` running, open the game on Sazkabet (**Kanadské body** tab) or Chance (the market
 is on the game page), press Ctrl+A, Ctrl+C, and the table appears in that window, ending with a line

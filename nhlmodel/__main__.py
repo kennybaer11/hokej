@@ -65,7 +65,7 @@ def cmd_watch(a):
     if a.forever:
         from .watch import file_logger, forever
         forever(interval=a.interval, min_ev=a.min_ev, fortuna=not a.no_fortuna, betano=not a.no_betano,
-                log=file_logger())
+                log=file_logger(), clipboard=not a.no_clipboard)
         return
     w = Watcher(day=a.day, threshold=a.threshold, update=not a.no_update, min_ev=a.min_ev, regions=a.regions,
                 fortuna=not a.no_fortuna, betano=not a.no_betano)
@@ -161,6 +161,7 @@ def main(argv=None):
     p.add_argument("--regions", default="us", help="Odds API regions, e.g. us or us,eu (cost x regions)")
     p.add_argument("--no-fortuna", action="store_true", help="don't read Fortuna prices")
     p.add_argument("--no-betano", action="store_true", help="don't read Betano prices")
+    p.add_argument("--no-clipboard", action="store_true", help="with --forever: don't check copied markets")
     p.add_argument("--forever", action="store_true",
                    help="keep watching day after day (log in data/watch.log); used by the Windows auto-start")
     p.set_defaults(f=cmd_watch)

@@ -488,36 +488,53 @@ def paste(w, team, text, min_ev=0.03, log_picks=True, log=print):
     return "\n".join(out)
 
 
-def clip_watch(min_ev=0.03, log_picks=True, poll=0.5, log=print):
+def clip_watch(min_ev=0.03, log_picks=True, poll=0.5, log=print, quiet=False):
     """Evaluate every bookmaker points market that gets copied to the clipboard, until Ctrl+C.
-    Other clipboard content is ignored. The same text copied twice is evaluated once."""
-    import hashlib
+    Other clipboard content is ignored. The same text copied twice is evaluated once.
+    quiet=True (inside the background watcher): one summary line per copy instead of the table;
+    picks still go to paper_bets.csv and Telegram."""
     w, seen = None, set()
     seq = books.clipboard_seq()
-    log("Watching the clipboard. On the bookmaker page press Ctrl+A, Ctrl+C - results appear here. "
-        "Ctrl+C in this window stops.")
+    if not quiet:
+        log("Watching the clipboard. On the bookmaker page press Ctrl+A, Ctrl+C - results appear here. "
+            "Ctrl+C in this window stops.")
     while True:
+        try:
+            seq, w = _clip_round(seq, w, seen, min_ev, log_picks, log, quiet)
+        except Exception as e:  # never let one bad copy stop the clipboard watch
+            log(f"[{datetime.now():%H:%M:%S}] clipboard: error {e!r}")
         time.sleep(poll)
-        now_seq = books.clipboard_seq()
-        if now_seq is not None and now_seq == seq:
-            continue
-        seq = now_seq
-        text = books.clipboard_text()
-        h = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
-        if h in seen or not text.strip():
-            continue
-        seen.add(h)
-        book, offer_map = books.parse_any(text)
-        if not offer_map:
-            continue
-        if w is None or w.day != nhl_today():
+
+
+def _clip_round(seq, w, seen, min_ev, log_picks, log, quiet):
+    """One look at the clipboard. Returns the updated (sequence number, Watcher)."""
+    import hashlib
+    now_seq = books.clipboard_seq()
+    if now_seq is not None and now_seq == seq:
+        return seq, w
+    seq = now_seq
+    text = books.clipboard_text()
+    h = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+    if h in seen or not text.strip():
+        return seq, w
+    seen.add(h)
+    book, offer_map = books.parse_any(text)
+    if not offer_map:
+        return seq, w
+    if w is None or w.day != nhl_today():
+        if not quiet:
             log("Loading the model ...")
-            w = Watcher(update=False, fortuna=False, betano=False, log=log)
+        w = Watcher(update=False, fortuna=False, betano=False, log=(lambda *a: None) if quiet else log)
+    out = paste(w, None, text, min_ev=min_ev, log_picks=log_picks, log=log)
+    picks = [l[:22].strip() for l in out.splitlines() if l.endswith("PICK")]
+    summary = f"=> {len(picks)} PICK(s): " + "; ".join(picks) if picks else "=> no PICK"
+    if quiet:
+        log(f"[{datetime.now():%H:%M:%S}] clipboard: {out.splitlines()[0]} {summary}")
+    else:
         log(f"\n[{datetime.now():%H:%M:%S}] {book} market copied")
-        out = paste(w, None, text, min_ev=min_ev, log_picks=log_picks, log=log)
         log(out)
-        picks = [l[:22].strip() for l in out.splitlines() if l.endswith("PICK")]
-        log(f"=> {len(picks)} PICK(s): " + "; ".join(picks) if picks else "=> no PICK")
+        log(summary)
+    return seq, w
 
 
 def file_logger(path=WATCH_LOG):
@@ -532,7 +549,7 @@ def file_logger(path=WATCH_LOG):
     return log
 
 
-def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6, log=print):
+def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6, log=print, clipboard=True):
     """Watch every NHL day, one after another, until stopped. After the last faceoff of a day it
     settles finished paper picks, then sleeps until wake_hour_et (US Eastern) of the next day -
     lines news usually appears around morning skates, ~11:00-13:00 ET (17:00-19:00 CET)."""
@@ -544,6 +561,11 @@ def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6
         log(f"[{datetime.now():%Y-%m-%d %H:%M}] another watcher is already running - exiting")
         return
     from . import settle
+    if clipboard:  # Sazkabet / Chance markets copied on this PC: picks go to Telegram
+        import threading
+        threading.Thread(target=clip_watch, kwargs={"min_ev": min_ev, "log": log, "quiet": True},
+                         daemon=True, name="clipboard").start()
+        log("Clipboard: copied Sazkabet / Chance / Betano / Fortuna markets are checked too")
     while True:
         day = nhl_today()
         try:

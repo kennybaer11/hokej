@@ -141,7 +141,15 @@ def is_pick(r, min_ev, min_role=MIN_ROLE):
     return r["ev"] >= min_ev and backed
 
 
-def log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
+_paper_lock = __import__("threading").Lock()
+
+
+def log_paper(*a, **k):
+    with _paper_lock:
+        return _log_paper(*a, **k)
+
+
+def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
     """Append new picks (see is_pick) to data/paper_bets.csv (once per event/player/side/line).
     Returns the newly logged rows."""
     seen = set()
