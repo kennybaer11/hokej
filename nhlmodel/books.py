@@ -200,6 +200,43 @@ def clipboard():
     return r.stdout.decode("utf-8", errors="replace")
 
 
+LINKS = ODDS_DIR / "links.json"
+LEAGUE_URL = {  # used when the match page itself is unknown (clipboard books)
+    "fortuna": "https://www.ifortuna.cz/sazeni/hokej/usa-3/nhl",
+    "betano": "https://www.betano.cz/sport/ledni-hokej/usa/nhl/10118/",
+    "sazka": "https://www.allwyn.cz/kurzove-sazky/kurzy/8/292",
+    "chance": "https://www.chance.cz/kurzy",
+}
+
+
+def _link_key(book, a, b):
+    return "|".join([book, *sorted([a, b])])
+
+
+def remember_link(book, home, away, url):
+    """Keep the latest match-page URL per book and team pair (data/odds/links.json)."""
+    try:
+        js = json.loads(LINKS.read_text(encoding="utf-8")) if LINKS.exists() else {}
+        js[_link_key(book, home, away)] = {"url": url, "at": datetime.now(timezone.utc).isoformat()}
+        LINKS.parent.mkdir(parents=True, exist_ok=True)
+        LINKS.write_text(json.dumps(js, indent=0), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def match_link(book, team, opp, max_age_h=36):
+    """Match page on the book if it was read in the last day and a half (so a link from an
+    earlier meeting of the same teams is never reused), else the book's NHL page (or None)."""
+    try:
+        js = json.loads(LINKS.read_text(encoding="utf-8")) if LINKS.exists() else {}
+        e = js.get(_link_key(book, team, opp))
+        if e and (datetime.now(timezone.utc) - datetime.fromisoformat(e["at"])).total_seconds() < max_age_h * 3600:
+            return e["url"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return LEAGUE_URL.get(book)
+
+
 def save_snapshot(book, home, away, offers, tag, raw=None, team_goals=None):
     now = datetime.now(timezone.utc)
     d = ODDS_DIR / datetime.now().date().isoformat()
@@ -342,6 +379,7 @@ class Betano:
         for e in self._events:
             slug = e.get("url", "")
             if NICK[home] in slug and NICK[away] in slug:
+                remember_link("betano", home, away, self.BASE + slug)
                 return "/api" + slug
         return None
 
@@ -414,6 +452,8 @@ class Fortuna:
                 for (hh, aa) in [(home, away)]:
                     if NICK[hh] in slug and NICK[aa] in slug:
                         self._links[key] = "https://www.ifortuna.cz" + h.split("?")[0]
+            if key in self._links:
+                remember_link("fortuna", home, away, self._links[key])
         return self._links.get(key)
 
     def prices(self, home, away, tag="scan"):

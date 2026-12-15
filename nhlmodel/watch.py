@@ -372,10 +372,15 @@ def picks_text(rows, game, min_ev=0.03):
     e = html.escape
     out = []
     for r in rows:
-        bet = (f"{int(r['point'] + 0.5)}+ bod" if r["point"] < 1 else f"{int(r['point'] + 0.5)}+ body") \
-            if r["side"] == "over" else "bez bodu"
-        out.append(f"🏒 <b>{e(r['player'])}</b> {e(bet)} @ <b>{r['price']:.2f}</b> "
-                   f"{BOOK_NAMES.get(r['book'], r['book'])}\n"
+        n = int(r["point"] + 0.5)
+        if r["side"] == "over":
+            bet = f"{n}+ bod" if n == 1 else f"{n}+ body"
+        else:
+            bet = "bez bodu" if n == 1 else f"max {n - 1} bod" if n == 2 else f"max {n - 1} body"
+        name = e(BOOK_NAMES.get(r["book"], r["book"]))
+        url = books.match_link(r["book"], r["team"], r["opp"])
+        book = f'<a href="{e(url)}">{name}</a>' if url else name
+        out.append(f"🏒 <b>{e(r['player'])}</b> {e(bet)} @ <b>{r['price']:.2f}</b> {book}\n"
                    f"Vklad <b>{r.get('stake', 1)}/10</b> · EV {r['ev']:+.0%} · min {(1 + min_ev) / r['model_p']:.2f}\n"
                    f"{e(game['home'])} - {e(game['away'])} {_local(game['start'])}")
     return "\n\n".join(out)
@@ -549,6 +554,19 @@ def file_logger(path=WATCH_LOG):
     return log
 
 
+def keep_awake(log=print):
+    """Ask Windows not to sleep while the watcher runs (also on battery). The request lives as
+    long as this process; the screen may still turn off. Lid close / power button set to Sleep
+    still win, so lid action should be 'Do nothing'."""
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        if ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED):
+            log("Keep-awake: Windows will not sleep while the watcher runs")
+    except Exception as e:
+        log(f"Keep-awake failed: {e}")
+
+
 def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6, log=print, clipboard=True):
     """Watch every NHL day, one after another, until stopped. After the last faceoff of a day it
     settles finished paper picks, then sleeps until wake_hour_et (US Eastern) of the next day -
@@ -561,6 +579,7 @@ def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6
         log(f"[{datetime.now():%Y-%m-%d %H:%M}] another watcher is already running - exiting")
         return
     from . import settle
+    keep_awake(log)
     if clipboard:  # Sazkabet / Chance markets copied on this PC: picks go to Telegram
         import threading
         threading.Thread(target=clip_watch, kwargs={"min_ev": min_ev, "log": log, "quiet": True},

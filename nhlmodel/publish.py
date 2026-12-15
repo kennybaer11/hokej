@@ -5,7 +5,9 @@ so it is safe to run again and again. The 'placed' flag is never touched here.
 Runs after the watcher logs a pick, after `paste`, after the daily settlement and with
 `py -m nhlmodel publish`.
 """
-from . import config, settle
+from datetime import datetime, timezone
+
+from . import books, config, settle
 
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS hockey;
@@ -39,11 +41,12 @@ CREATE TABLE IF NOT EXISTS hockey.tip (
 );
 ALTER TABLE hockey.tip ADD COLUMN IF NOT EXISTS stake integer;  -- 0-10 rating, 10 = 1 unit
 ALTER TABLE hockey.tip ADD COLUMN IF NOT EXISTS placed_at timestamptz;  -- set by betken.cz's tick
+ALTER TABLE hockey.tip ADD COLUMN IF NOT EXISTS url text;  -- the match (or NHL) page on the book
 """
 
 COLS = ["key", "event_id", "created", "kickoff", "team", "opp", "player", "player_id", "side", "line", "book",
         "price", "p_model", "p_market", "ev", "reason", "status", "pts", "won", "pnl", "close_price", "clv",
-        "close_p", "ev_close", "stake"]
+        "close_p", "ev_close", "stake", "url"]
 
 
 def _num(v):
@@ -67,7 +70,22 @@ def _row(r):
         "close_price": _num(r["close_price"]), "clv": _num(r["clv"]),
         "close_p": _num(r["close_p_novig"]), "ev_close": _num(r["ev_at_close"]),
         "stake": int(r["stake"]) if r.get("stake") not in ("", None) else None,
+        "url": _url(r),
     }
+
+
+def _url(r):
+    """Book link, looked up only before faceoff; afterwards the stored one is kept (see push)."""
+    try:
+        if status_open(r) and datetime.fromisoformat(r["commence"].replace("Z", "+00:00")) > datetime.now(timezone.utc):
+            return books.match_link(r["book"], r["team"], r["opp"])
+    except ValueError:
+        pass
+    return None
+
+
+def status_open(r):
+    return r["status"] not in ("win", "loss", "void")
 
 
 def push(rows=None, log=print):
@@ -83,7 +101,8 @@ def push(rows=None, log=print):
         return None
     rows = settle.settle() if rows is None else rows
     data = [_row(r) for r in rows]
-    upd = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLS[1:] if c != "created")
+    upd = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLS[1:] if c not in ("created", "url"))
+    upd += ", url = COALESCE(EXCLUDED.url, hockey.tip.url)"
     with psycopg.connect(url, connect_timeout=20) as conn, conn.cursor() as cur:
         cur.execute(SCHEMA)
         for d in data:
