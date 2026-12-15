@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS hockey.tip (
     placed        boolean NOT NULL DEFAULT false
 );
 ALTER TABLE hockey.tip ADD COLUMN IF NOT EXISTS stake integer;  -- 0-10 rating, 10 = 1 unit
+ALTER TABLE hockey.tip ADD COLUMN IF NOT EXISTS placed_at timestamptz;  -- set by betken.cz's tick
 """
 
 COLS = ["key", "event_id", "created", "kickoff", "team", "opp", "player", "player_id", "side", "line", "book",
