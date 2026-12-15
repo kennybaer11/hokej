@@ -77,7 +77,7 @@ def to_lineup(comb, team, opp, model):
         "team": team, "opp": opp,
         "forwards": [groups[k] for k in ("f1", "f2", "f3", "f4") if groups.get(k)],
         "defense": [groups[k] for k in ("d1", "d2", "d3") if groups.get(k)],
-        "pp1": groups.get("pp1", []), "pp2": groups.get("pp2", []),
+        "pp1": groups.get("pp1", []), "pp2": groups.get("pp2", []), "goalie": goalie,
     }
     meta = {"updated": comb.get("updatedAt"), "source_name": comb.get("sourceName"),
             "source": comb.get("source"), "goalie": goalie, "injuries": injuries, "unmatched": unmatched}

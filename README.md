@@ -174,6 +174,16 @@ Expected points = λ_EV + λ_PP + λ_other, then P(1+) = 1 − e^(−λ) (Poisso
 - **λ_EV** = 5v5 TOI for the line slot × line's on-ice GF/60 (mean of linemates) × player's share of on-ice goals he gets a point on (IPP) × opponent 5v5 GA factor
 - **λ_PP** = PP TOI for PP1/PP2 × unit's on-ice PP GF/60 × PP IPP × opponent PK factor
 - **λ_other**: OT, 4v4, empty-net and shorthanded points
+- **Opponent goalie**: λ_EV and λ_PP × (tonight's starter's goals per shot ÷ his team's usual goals per
+  shot), both shrunk toward the league with 1,500 pseudo-shots. The starter comes from the line news
+  (Daily Faceoff "g1"). The team's usual goalies are already in its defence rating, so only the
+  difference counts. Data: `nhlmodel/goalies.py`, cached in `data/goalies.json`.
+- **Market team goals**: Betano's team totals (over/under 1.5/2.5/3.5 goals per team) give the market's
+  expected goals for each team. Divided by the model's own expected team goals and by the average of
+  that ratio over the logged games, it scales the team's players by that factor^`TG_WEIGHT` (0.5,
+  capped 0.8–1.25 before the power). This brings in things the model doesn't see: injuries, form,
+  back-to-backs, home ice. It moves teams relative to each other, not the overall level.
+  Logged to `data/team_goals.csv`; the scan header shows both factors per team.
 
 Every rate is shrunk toward the league average for the position and recency-weighted (half-life 120
 days for rates, 21 days for TOI). Slot TOI shares (L1–L4, D1–D3, PP1/PP2) are league averages measured
@@ -211,6 +221,20 @@ Memory: scoring rates weight past games by a mix of a 120-day half-life (70%) an
 running hot got 35.4% against 31.1% actual, and cold ones 48.7% against 52.2%. The mix halves that
 error with no loss in overall accuracy. Bookmakers price form toward the long-term level too.
 
+Opponent goalie (actual starter; 1,500 pseudo-shots), log loss, all players:
+
+| | Jan–Mar 2026 (n=18,446) | Nov–Dec 2026 (n=10,688) |
+|---|---|---|
+| no goalie factor | 0.59441 | 0.59618 |
+| goalie factor | **0.59406** | **0.59615** |
+
+A small gain, as expected: a goalie's save rate is mostly noise over a few hundred shots, so it is shrunk hard.
+
+Market team goals: there are no historical team-total prices to backtest with, so `TG_WEIGHT = 0.5`
+is a cautious start. Every price the watcher reads is logged. After a few weeks,
+`py -m nhlmodel teamgoals` compares model-only, market-only and blends against the goals actually
+scored and names the best weight.
+
 Calibration: the raw model was too compressed. Depth players were about 3 points too high and stars too low.
 It is corrected with λ_cal = 1.12 · λ^1.2, fitted on Jan–Mar 2026 and checked on Nov–Dec 2026. On
 the check period every probability bucket is within 1–2 points, and the 2+ points rate matches
@@ -220,6 +244,6 @@ line rushes before the game but isn't identical to it.
 
 ## Not in the model yet
 
-- Starting goalie (the opponent factor is team-level)
-- Home ice, back-to-backs, team-specific slot TOI
+- Home ice and back-to-backs as model terms (covered indirectly by the market team-goals factor)
+- Team-specific slot TOI
 - Live odds (step 3) and the line-news feed (step 2)

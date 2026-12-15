@@ -17,6 +17,11 @@ from .report import SITE, notify, table
 LINES = api.DATA / "lines"
 ALERTS = api.DATA / "alerts.log"
 WATCH_LOG = api.DATA / "watch.log"
+TEAM_GOALS = api.DATA / "team_goals.csv"
+# How much of the market's view of a team's goals (Betano team totals) to take, after removing the
+# average market/model level gap. 0 = ignore the market, 1 = take it fully. Not backtestable yet
+# (no historical totals); `py -m nhlmodel teamgoals` tests it on the games logged since 2026-12-15.
+TG_WEIGHT = 0.5
 
 
 def nhl_today():
@@ -102,13 +107,58 @@ class Watcher:
         if team not in self.latest:
             f = self.dir / f"{team}.json"
             if f.exists():
-                self.latest[team] = json.loads(f.read_text(encoding="utf-8"))["lineup"]
+                st = json.loads(f.read_text(encoding="utf-8"))
+                self.latest[team] = st["lineup"]
+                self.latest[team].setdefault("goalie", st.get("meta", {}).get("goalie"))
             else:
                 lu, _ = news.to_lineup(news.fetch(team), team, self.teams[team][0], self.model)
                 self.latest[team] = news.order_by_toi(lu, self.model)
         lu = dict(self.latest[team])
         lu["opp"] = self.teams[team][0]
         return lu
+
+    def prepare(self, team, lu=None):
+        """Lineup plus tonight's game context: opponent's starting goalie and the market factor."""
+        lu = dict(lu or self.current_lineup(team))
+        opp, game = self.teams[team]
+        try:
+            lu["opp_goalie"] = self.current_lineup(opp).get("goalie")
+        except Exception:
+            lu["opp_goalie"] = None
+        lu["tg_adj"], lu["tg_note"] = self.market_factor(team, opp, game, lu["opp_goalie"])
+        return lu
+
+    def market_factor(self, team, opp, game, opp_goalie):
+        """Scale a team's players by how the market's expected team goals differ from the model's.
+        The average market/model ratio (recent logged games) is divided out first, so this only
+        moves teams relative to each other and keeps the backtested overall level."""
+        import csv, math
+        tg = books.latest_team_goals(game["home"], game["away"])
+        if not tg or team not in tg:
+            return 1.0, None
+        model_mu = self.model.team_goals(team, opp, opp_goalie)
+        mkt = tg[team]
+        key = (self.day, team)
+        rows = []
+        if TEAM_GOALS.exists():
+            with open(TEAM_GOALS, encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+        last = {(r["day"], r["team"]): r for r in rows}
+        if key not in last or abs(float(last[key]["market"]) - mkt) > 1e-6 \
+                or abs(float(last[key]["model"]) - model_mu) > 0.005:
+            new = not TEAM_GOALS.exists()
+            with open(TEAM_GOALS, "a", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["day", "game_id", "team", "opp", "market", "model", "logged"])
+                w.writerow([self.day, game.get("id", ""), team, opp, f"{mkt:.3f}", f"{model_mu:.3f}",
+                            datetime.now().isoformat(timespec="seconds")])
+            last[key] = {"market": mkt, "model": model_mu}
+        recent = [float(r["market"]) / float(r["model"]) for r in last.values()
+                  if float(r["model"]) > 0] or [mkt / model_mu]
+        norm = math.exp(sum(math.log(x) for x in recent) / len(recent))
+        f = min(max((mkt / model_mu) / norm, 0.8), 1.25) ** TG_WEIGHT
+        return f, f"team goals: market {mkt:.2f} vs model {model_mu:.2f} -> x{f:.3f}"
 
     # ---------- odds ----------
     def event_for(self, game):
@@ -153,13 +203,26 @@ class Watcher:
     def evaluate_game(self, game, offer_map):
         proj = []
         for t in (game["home"], game["away"]):
-            proj += self.model.project_lineup(self.current_lineup(t))
+            proj += self.model.project_lineup(self.prepare(t))
         return edges.evaluate(self.model, proj, offer_map, (game["home"], game["away"]))
 
     def game_edges(self, game, tag):
         """Fetch prices for a game and evaluate both teams. Returns (notes, rows)."""
         offer_map, notes = self.game_offers(game, tag)
-        return notes, self.evaluate_game(game, offer_map) if offer_map else []
+        rows = self.evaluate_game(game, offer_map) if offer_map else []
+        return notes + self.context_notes(game), rows
+
+    def context_notes(self, game):
+        out = []
+        for t in (game["away"], game["home"]):
+            lu = self.prepare(t)
+            g = lu.get("opp_goalie")
+            if g:
+                adj = self.model.goalie_adj(lu["opp"], g)
+                out.append(f"{t} faces G {g.split(' ', 1)[-1]} x{adj:.3f}")
+            if lu.get("tg_note"):
+                out.append(f"{t} {lu['tg_note']}")
+        return out
 
     # ---------- polling ----------
     def check(self, team, force=False, manual=False):
@@ -183,7 +246,7 @@ class Watcher:
             ref, ref_label = self.last_game_lineup(team), "last game"
         ref = news.order_by_toi(ref, m) if ref else None
         changes = news.diff(ref, lineup, self.name) if ref else []
-        rows = m.project_lineup(lineup)
+        rows = m.project_lineup(self.prepare(team, lineup))
         old_p = prev.get("p1", {}) if prev else {}
         self.latest[team] = lineup
         if not manual:

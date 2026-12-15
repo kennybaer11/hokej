@@ -35,6 +35,10 @@ CAL_C = 1.12
 CAL_K = 1.2
 K_TEAM_EV_MIN = 1500
 K_TEAM_PK_MIN = 150
+# Opponent's starting goalie: his goals-per-shot vs his team's usual goaltending, shrunk toward
+# the league with GOALIE_K pseudo-shots (team rate: TEAM_GOALIE_K). Tuned by backtest.
+GOALIE_K = 1500
+TEAM_GOALIE_K = 1500
 
 
 def grp(pos):
@@ -61,8 +65,10 @@ def american(p):
 
 
 class Model:
-    def __init__(self, games, asof=None, half_life=120, toi_half_life=21, long_mix=None, long_half_life=480):
-        """Fit on games strictly before `asof` (ISO date). Default: all games."""
+    def __init__(self, games, asof=None, half_life=120, toi_half_life=21, long_mix=None, long_half_life=480,
+                 goalies="auto", goalie_k=None):
+        """Fit on games strictly before `asof` (ISO date). Default: all games.
+        goalies: goalies.load() output, "auto" to load it, None to switch the goalie factor off."""
         if asof:
             games = [g for g in games if g["date"] < asof]
             ref = asof
@@ -143,6 +149,37 @@ class Model:
             self.lg_oth[gr] = sum(S["sh_pts"] + S["oth_pts"] for S in ps) / sum(S["w"] for S in ps)
         self.lg_team_pp = tt("pp_sec_t") / tt("wt")
 
+        # goalies (same recency weights as the scoring rates)
+        if goalies == "auto":
+            from . import goalies as _g
+            goalies = _g.load()
+        self.goalie_k = GOALIE_K if goalie_k is None else goalie_k
+        self.gs = defaultdict(lambda: [0.0, 0.0])        # goalie id -> [w*shots, w*goals]
+        self.gteam = defaultdict(lambda: [0.0, 0.0])     # team -> [w*shots, w*goals]
+        self.gname, self.gteam_of = {}, {}
+        if goalies:
+            gdate = {}
+            for g in games:
+                age = _days(g["date"], ref)
+                mix = LONG_MIX if long_mix is None else long_mix
+                w = (1 - mix) * 0.5 ** (age / half_life) + mix * 0.5 ** (age / long_half_life)
+                x = goalies.get(str(g["game_id"]))
+                if not x:
+                    continue
+                for ab, T in x["teams"].items():
+                    for gid, (sh, ga) in T["g"].items():
+                        gid = int(gid)
+                        self.gs[gid][0] += w * sh
+                        self.gs[gid][1] += w * ga
+                        self.gteam[ab][0] += w * sh
+                        self.gteam[ab][1] += w * ga
+                        if g["date"] >= gdate.get(gid, ""):
+                            gdate[gid] = g["date"]
+                            self.gteam_of[gid] = ab
+                            self.gname[gid] = x["names"].get(str(gid), str(gid))
+        sh = sum(v[0] for v in self.gteam.values())
+        self.lg_gps = sum(v[1] for v in self.gteam.values()) / sh if sh else None
+
     # ---------- rates ----------
     def rates(self, pid):
         S, gr = self.p[pid], grp(self.info[pid]["pos"])
@@ -186,15 +223,50 @@ class Model:
         r = (T["sh_ga"] + self.lg_pk * K_TEAM_PK_MIN / 60) / (T["sh_sec"] / 3600 + K_TEAM_PK_MIN / 60)
         return r / self.lg_pk
 
+    def find_goalie(self, name, team=None):
+        if name is None:
+            return None
+        if isinstance(name, int) or str(name).isdigit():
+            return int(name)
+        n = _norm(name)
+        for test in (lambda f: f == n, lambda f: f.split(" ", 1)[-1] == n, lambda f: f.endswith(" " + n)):
+            hits = [g for g, f in self.gname.items() if test(_norm(f))
+                    and (team is None or self.gteam_of.get(g) == team)]
+            if len(hits) == 1:
+                return hits[0]
+        return None
+
+    def goalie_adj(self, opp, goalie):
+        """Scoring factor for facing `goalie` (id or name) instead of `opp`'s usual goaltending."""
+        gid = self.find_goalie(goalie, opp)
+        if gid is None or not self.lg_gps:
+            return 1.0
+        lg, k = self.lg_gps, self.goalie_k
+        sh, ga = self.gs.get(gid, (0.0, 0.0))
+        tsh, tga = self.gteam.get(opp, (0.0, 0.0))
+        g_rate = (ga + k * lg) / (sh + k)
+        t_rate = (tga + TEAM_GOALIE_K * lg) / (tsh + TEAM_GOALIE_K)
+        return g_rate / t_rate
+
+    def team_goals(self, team, opp, goalie=None):
+        """Model's expected goals for `team` vs `opp` (5v5 + PP + league-average other goals)."""
+        T = self.t[team]
+        ev = (T["ev_gf"] + self.lg_ev * K_TEAM_EV_MIN / 60) / (T["ev_sec"] / 3600 + K_TEAM_EV_MIN / 60)
+        pp = (T["pp_gf"] + self.lg_pp * K_TEAM_PK_MIN / 60) / (T["pp_sec"] / 3600 + K_TEAM_PK_MIN / 60)
+        g = self.goalie_adj(opp, goalie)
+        oth = sum(X["sh_gf"] + X["oth_gf"] for X in self.t.values()) / sum(X["w"] for X in self.t.values())
+        return (self.team_ev_pg(team) / 3600 * ev * self.opp_ev_adj(opp)
+                + self.exp_pp(team, opp) / 3600 * pp * self.opp_pk_adj(opp)) * g + oth
+
     # ---------- projection ----------
-    def project(self, pid, opp, ev_toi=None, pp_toi=None, ev_line=None, pp_line=None):
+    def project(self, pid, opp, ev_toi=None, pp_toi=None, ev_line=None, pp_line=None, g_adj=1.0, post=1.0):
         r = self.rates(pid)
         ev_toi = r["ev_toi"] if ev_toi is None else ev_toi
         pp_toi = r["pp_toi"] if pp_toi is None else pp_toi
-        lam_ev = ev_toi / 3600 * (ev_line or r["ev_gf60"]) * r["ipp_ev"] * self.opp_ev_adj(opp)
-        lam_pp = pp_toi / 3600 * (pp_line or r["pp_gf60"]) * r["ipp_pp"] * self.opp_pk_adj(opp)
+        lam_ev = ev_toi / 3600 * (ev_line or r["ev_gf60"]) * r["ipp_ev"] * self.opp_ev_adj(opp) * g_adj
+        lam_pp = pp_toi / 3600 * (pp_line or r["pp_gf60"]) * r["ipp_pp"] * self.opp_pk_adj(opp) * g_adj
         raw = lam_ev + lam_pp + r["oth_pg"]
-        lam = CAL_C * raw ** CAL_K if raw > 0 else 0.0
+        lam = (CAL_C * raw ** CAL_K if raw > 0 else 0.0) * post
         s = lam / raw if raw > 0 else 1.0  # keep the EV / PP split, scaled to the calibrated total
         lam_ev, lam_pp = lam_ev * s, lam_pp * s
         return {"lam": lam, "lam_ev": lam_ev, "lam_pp": lam_pp, "ev_toi": ev_toi, "pp_toi": pp_toi,
@@ -220,8 +292,12 @@ class Model:
         raise KeyError(f"player '{name}' not found" + (f" on {team}" if team else ""))
 
     def project_lineup(self, lineup):
-        """lineup: {team, opp, forwards: [[3 names]...], defense: [[2]...], pp1: [5], pp2: [5]}"""
+        """lineup: {team, opp, forwards: [[3 names]...], defense: [[2]...], pp1: [5], pp2: [5],
+        opp_goalie: opponent's starting goalie (id or name; optional),
+        tg_adj: market team-goals factor (optional, see watch.market_factor)}"""
         team, opp = lineup["team"], lineup["opp"]
+        g_adj = self.goalie_adj(opp, lineup.get("opp_goalie"))
+        post = lineup.get("tg_adj") or 1.0
         tev, tpp = self.team_ev_pg(team), self.exp_pp(team, opp)
         pp_scale = tpp / max(self.team_pp_pg(team), 1)
         ev_slots = {"F": [("F", i) for i in range(1, 5)], "D": [("D", i) for i in range(1, 4)]}
@@ -258,14 +334,14 @@ class Model:
             r = self.rates(p)
             own_pp = r["pp_toi"] * pp_scale
             u["pp_toi"] = shifted(own_pp, slot_pp[u["pp_key"]], slot_pp)
-            base = self.project(p, opp, pp_toi=own_pp)
+            base = self.project(p, opp, pp_toi=own_pp, g_adj=g_adj, post=post)
             new = self.project(p, opp, ev_toi=u["ev_toi"], pp_toi=u["pp_toi"],
-                               ev_line=u["ev_line"], pp_line=u["pp_line"])
+                               ev_line=u["ev_line"], pp_line=u["pp_line"], g_adj=g_adj, post=post)
             for k in ("lam", "lam_ev", "lam_pp", "ev_toi", "pp_toi"):
                 new[k] = base[k] + LINE_WEIGHT * (new[k] - base[k])
             new["p1"], new["p2"] = poisson_ge(new["lam"], 1), poisson_ge(new["lam"], 2)
             out.append({"id": p, "name": self.info[p]["name"], "slot": u["slot"], "pp": u["pp"],
-                        "gp": r["gp"], "base": base, "lines": new})
+                        "gp": r["gp"], "base": base, "lines": new, "g_adj": g_adj, "tg_adj": post})
         return out
 
 

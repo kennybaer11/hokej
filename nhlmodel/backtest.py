@@ -18,7 +18,12 @@ def _ll(p, y):
     return -(y * math.log(p) + (1 - y) * math.log(1 - p))
 
 
-def run(games, start, end="9999-12-31", min_gp=5, log=print, **model_kw):
+def run(games, start, end="9999-12-31", min_gp=5, log=print, goalie_starter=True, **model_kw):
+    """goalie_starter: tell the model the opponent's actual starting goalie (announced before
+    games, so fair to use)."""
+    from . import goalies as G
+    gdata = G.load()
+    model_kw.setdefault("goalies", gdata)
     days = sorted({g["date"] for g in games if start <= g["date"] <= end})
     by_day = defaultdict(list)
     for g in games:
@@ -33,6 +38,9 @@ def run(games, start, end="9999-12-31", min_gp=5, log=print, **model_kw):
                 lu["defense"] = [x for x in lu["defense"] if all(p in m.info for p in x)]
                 lu["pp1"] = [p for p in lu["pp1"] if p in m.info]
                 lu["pp2"] = [p for p in lu["pp2"] if p in m.info]
+                opp = lu["opp"]
+                if goalie_starter and str(g["game_id"]) in gdata:
+                    lu["opp_goalie"] = gdata[str(g["game_id"])]["teams"].get(opp, {}).get("starter")
                 proj = {x["id"]: x for x in m.project_lineup(lu)}
                 for r in g["players"]:
                     x = proj.get(r["id"])
@@ -41,7 +49,7 @@ def run(games, start, end="9999-12-31", min_gp=5, log=print, **model_kw):
                     naive = 1 - math.exp(-m.rates(r["id"])["ppg"])
                     recs.append({"y": int(r["pts"] >= 1), "naive": naive,
                                  "base": x["base"]["p1"], "lines": x["lines"]["p1"],
-                                 "lam": x["lines"]["lam"], "pts": r["pts"]})
+                                 "lam": x["lines"]["lam"], "pts": r["pts"], "g_adj": x["g_adj"]})
         if n % 10 == 0:
             log(f"  {n}/{len(days)} days")
     return recs

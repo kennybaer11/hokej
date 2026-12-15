@@ -200,13 +200,77 @@ def clipboard():
     return r.stdout.decode("utf-8", errors="replace")
 
 
-def save_snapshot(book, home, away, offers, tag, raw=None):
+def save_snapshot(book, home, away, offers, tag, raw=None, team_goals=None):
     now = datetime.now(timezone.utc)
     d = ODDS_DIR / datetime.now().date().isoformat()
     d.mkdir(parents=True, exist_ok=True)
+    js = {"book": book, "fetched": now.isoformat(), "tag": tag, "offers": offers,
+          "raw": raw[:200000] if raw else None}
+    if team_goals:
+        js["team_goals"] = team_goals
     (d / f"{away}@{home}_{now:%H%M%S}_{book}_{tag}.json").write_text(
-        json.dumps({"book": book, "fetched": now.isoformat(), "tag": tag, "offers": offers,
-                    "raw": raw[:200000] if raw else None}, ensure_ascii=False), encoding="utf-8")
+        json.dumps(js, ensure_ascii=False), encoding="utf-8")
+
+
+def latest_team_goals(home, away, max_age_h=18):
+    """Most recent market team-goals estimate saved for this game (any book), or None."""
+    now = datetime.now(timezone.utc)
+    best = None
+    for f in sorted(ODDS_DIR.glob(f"*/{away}@{home}_*.json")):
+        try:
+            js = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        tg = js.get("team_goals")
+        if not tg:
+            continue
+        age = (now - datetime.fromisoformat(js["fetched"])).total_seconds() / 3600
+        if age <= max_age_h and (best is None or js["fetched"] > best[0]):
+            best = (js["fetched"], tg)
+    return best[1] if best else None
+
+
+def _poisson_cdf(k, mu):
+    import math
+    return sum(math.exp(-mu) * mu ** i / math.factorial(i) for i in range(int(k) + 1))
+
+
+def fit_mu(lines):
+    """Poisson mean that best fits no-vig P(over L) for lines [(L, p_over)] (least squares)."""
+    if not lines:
+        return None
+    best = None
+    for i in range(50, 600):
+        mu = i / 100
+        err = sum((1 - _poisson_cdf(L, mu) - p) ** 2 for L, p in lines)
+        if best is None or err < best[0]:
+            best = (err, mu)
+    return best[1]
+
+
+def parse_betano_team_goals(data):
+    """Market expected regulation goals per team from Betano's team-total markets
+    (HGTO home / AGTO away: 'Více než / Méně než' at 1.5, 2.5, 3.5)."""
+    markets = (data.get("event") or {}).get("markets") or data.get("markets") or []
+    out = {}
+    for mk in markets:
+        side = {"HGTO": "home", "AGTO": "away"}.get(str(mk.get("type")))
+        if not side:
+            continue
+        by_line = {}
+        for s in mk.get("selections", []):
+            L, name, price = s.get("handicap"), s.get("name", ""), s.get("price")
+            if L is None or not price:
+                continue
+            k = "over" if name.startswith("Více") else "under" if name.startswith("Méně") else None
+            if k:
+                by_line.setdefault(float(L), {})[k] = float(price)
+        lines = [(L, (1 / d["over"]) / (1 / d["over"] + 1 / d["under"]))
+                 for L, d in sorted(by_line.items()) if "over" in d and "under" in d]
+        mu = fit_mu(lines)
+        if mu:
+            out[side] = mu
+    return out if len(out) == 2 else None
 
 
 # ---------------- Betano reader ----------------
@@ -285,9 +349,13 @@ class Betano:
         path = self.match_path(home, away)
         if not path:
             return {}
-        offers = parse_betano_json(self._get(path))
-        if offers:
-            save_snapshot("betano", home, away, offers, tag)
+        data = self._get(path)
+        offers = parse_betano_json(data)
+        tg = parse_betano_team_goals(data)
+        if tg:
+            tg = {home: tg["home"], away: tg["away"]}
+        if offers or tg:
+            save_snapshot("betano", home, away, offers, tag, team_goals=tg)
         return offers
 
     def close(self):

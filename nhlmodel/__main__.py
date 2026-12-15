@@ -127,6 +127,11 @@ def cmd_backtest(a):
     backtest.report(recs)
 
 
+def cmd_teamgoals(a):
+    from . import teamgoals
+    teamgoals.report()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="nhlmodel")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -175,6 +180,8 @@ def main(argv=None):
     p.add_argument("--min-ev", type=float, default=0.03)
     p.add_argument("--no-log", action="store_true", help="don't log picks to paper_bets.csv")
     p.set_defaults(f=cmd_paste)
+    p = sub.add_parser("teamgoals", help="test the market team-goals factor on logged games")
+    p.set_defaults(f=cmd_teamgoals)
     p = sub.add_parser("results", help="settle paper picks and report ROI and closing line value")
     p.add_argument("--no-update", action="store_true", help="skip downloading finished games first")
     p.set_defaults(f=cmd_results)
