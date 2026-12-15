@@ -39,6 +39,19 @@ K_TEAM_PK_MIN = 150
 # the league with GOALIE_K pseudo-shots (team rate: TEAM_GOALIE_K). Tuned by backtest.
 GOALIE_K = 1500
 TEAM_GOALIE_K = 1500
+# Game context, multiplied into expected points. Fitted on 2025-26 (Nov-Mar), checked on Nov-Dec
+# 2026: home +1.8% / away -1.8%; second night of a back-to-back about -7.5% vs rested (rested is
+# 1.012 so the average level stays where the calibration put it). Opponent on a back-to-back: no
+# effect found (its backup goalie is handled by the goalie factor).
+HOME_ADJ = 1.018
+B2B_ADJ = 0.936
+REST_ADJ = 1.012
+
+
+def context_adj(home=None, b2b=None):
+    """Multiplier for home/away (None = unknown) and back-to-back (None = unknown)."""
+    f = 1.0 if home is None else (HOME_ADJ if home else 2 - HOME_ADJ)
+    return f * (1.0 if b2b is None else (B2B_ADJ if b2b else REST_ADJ))
 
 
 def grp(pos):
@@ -248,15 +261,16 @@ class Model:
         t_rate = (tga + TEAM_GOALIE_K * lg) / (tsh + TEAM_GOALIE_K)
         return g_rate / t_rate
 
-    def team_goals(self, team, opp, goalie=None):
-        """Model's expected goals for `team` vs `opp` (5v5 + PP + league-average other goals)."""
+    def team_goals(self, team, opp, goalie=None, home=None, b2b=None):
+        """Model's expected goals for `team` vs `opp` (5v5 + PP + league-average other goals),
+        including home ice and back-to-back."""
         T = self.t[team]
         ev = (T["ev_gf"] + self.lg_ev * K_TEAM_EV_MIN / 60) / (T["ev_sec"] / 3600 + K_TEAM_EV_MIN / 60)
         pp = (T["pp_gf"] + self.lg_pp * K_TEAM_PK_MIN / 60) / (T["pp_sec"] / 3600 + K_TEAM_PK_MIN / 60)
         g = self.goalie_adj(opp, goalie)
         oth = sum(X["sh_gf"] + X["oth_gf"] for X in self.t.values()) / sum(X["w"] for X in self.t.values())
-        return (self.team_ev_pg(team) / 3600 * ev * self.opp_ev_adj(opp)
-                + self.exp_pp(team, opp) / 3600 * pp * self.opp_pk_adj(opp)) * g + oth
+        return ((self.team_ev_pg(team) / 3600 * ev * self.opp_ev_adj(opp)
+                 + self.exp_pp(team, opp) / 3600 * pp * self.opp_pk_adj(opp)) * g + oth) * context_adj(home, b2b)
 
     # ---------- projection ----------
     def project(self, pid, opp, ev_toi=None, pp_toi=None, ev_line=None, pp_line=None, g_adj=1.0, post=1.0):
@@ -297,7 +311,8 @@ class Model:
         tg_adj: market team-goals factor (optional, see watch.market_factor)}"""
         team, opp = lineup["team"], lineup["opp"]
         g_adj = self.goalie_adj(opp, lineup.get("opp_goalie"))
-        post = lineup.get("tg_adj") or 1.0
+        ctx = context_adj(lineup.get("home"), lineup.get("b2b"))
+        post = (lineup.get("tg_adj") or 1.0) * ctx
         tev, tpp = self.team_ev_pg(team), self.exp_pp(team, opp)
         pp_scale = tpp / max(self.team_pp_pg(team), 1)
         ev_slots = {"F": [("F", i) for i in range(1, 5)], "D": [("D", i) for i in range(1, 4)]}
@@ -341,7 +356,8 @@ class Model:
                 new[k] = base[k] + LINE_WEIGHT * (new[k] - base[k])
             new["p1"], new["p2"] = poisson_ge(new["lam"], 1), poisson_ge(new["lam"], 2)
             out.append({"id": p, "name": self.info[p]["name"], "slot": u["slot"], "pp": u["pp"],
-                        "gp": r["gp"], "base": base, "lines": new, "g_adj": g_adj, "tg_adj": post})
+                        "gp": r["gp"], "base": base, "lines": new, "g_adj": g_adj, "tg_adj": lineup.get("tg_adj") or 1.0,
+                        "ctx": ctx})
         return out
 
 

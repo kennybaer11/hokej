@@ -18,13 +18,22 @@ def _ll(p, y):
     return -(y * math.log(p) + (1 - y) * math.log(1 - p))
 
 
-def run(games, start, end="9999-12-31", min_gp=5, log=print, goalie_starter=True, **model_kw):
+def _prev(d):
+    from datetime import date, timedelta
+    return (date.fromisoformat(d) - timedelta(days=1)).isoformat()
+
+
+def run(games, start, end="9999-12-31", min_gp=5, log=print, goalie_starter=True, context=True, **model_kw):
     """goalie_starter: tell the model the opponent's actual starting goalie (announced before
     games, so fair to use)."""
     from . import goalies as G
     gdata = G.load()
     model_kw.setdefault("goalies", gdata)
     days = sorted({g["date"] for g in games if start <= g["date"] <= end})
+    played = defaultdict(set)
+    for g in games:
+        played[g["home"]].add(g["date"])
+        played[g["away"]].add(g["date"])
     by_day = defaultdict(list)
     for g in games:
         by_day[g["date"]].append(g)
@@ -39,6 +48,8 @@ def run(games, start, end="9999-12-31", min_gp=5, log=print, goalie_starter=True
                 lu["pp1"] = [p for p in lu["pp1"] if p in m.info]
                 lu["pp2"] = [p for p in lu["pp2"] if p in m.info]
                 opp = lu["opp"]
+                if context:
+                    lu["home"], lu["b2b"] = ab == g["home"], _prev(d) in played[ab]
                 if goalie_starter and str(g["game_id"]) in gdata:
                     lu["opp_goalie"] = gdata[str(g["game_id"])]["teams"].get(opp, {}).get("starter")
                 proj = {x["id"]: x for x in m.project_lineup(lu)}
@@ -49,7 +60,9 @@ def run(games, start, end="9999-12-31", min_gp=5, log=print, goalie_starter=True
                     naive = 1 - math.exp(-m.rates(r["id"])["ppg"])
                     recs.append({"y": int(r["pts"] >= 1), "naive": naive,
                                  "base": x["base"]["p1"], "lines": x["lines"]["p1"],
-                                 "lam": x["lines"]["lam"], "pts": r["pts"], "g_adj": x["g_adj"]})
+                                 "lam": x["lines"]["lam"], "pts": r["pts"], "g_adj": x["g_adj"],
+                                 "home": ab == g["home"], "b2b": _prev(d) in played[ab],
+                                 "opp_b2b": _prev(d) in played[opp], "ctx": x.get("ctx", 1.0)})
         if n % 10 == 0:
             log(f"  {n}/{len(days)} days")
     return recs

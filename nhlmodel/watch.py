@@ -125,10 +125,22 @@ class Watcher:
             lu["opp_goalie"] = self.current_lineup(opp).get("goalie")
         except Exception:
             lu["opp_goalie"] = None
-        lu["tg_adj"], lu["tg_note"] = self.market_factor(team, opp, game, lu["opp_goalie"])
+        lu["home"] = team == game["home"]
+        lu["b2b"] = self.back_to_back(team)
+        lu["tg_adj"], lu["tg_note"] = self.market_factor(team, opp, game, lu)
         return lu
 
-    def market_factor(self, team, opp, game, opp_goalie):
+    def back_to_back(self, team):
+        """True if `team` played on the previous NHL day (None if the schedule can't be read)."""
+        if not hasattr(self, "_yesterday"):
+            prev = (datetime.fromisoformat(self.day) - timedelta(days=1)).date().isoformat()
+            try:
+                self._yesterday = {t for g in todays_games(prev) for t in (g["home"], g["away"])}
+            except Exception:
+                self._yesterday = None
+        return None if self._yesterday is None else team in self._yesterday
+
+    def market_factor(self, team, opp, game, lu):
         """Scale a team's players by how the market's expected team goals differ from the model's.
         The average market/model ratio (recent logged games) is divided out first, so this only
         moves teams relative to each other and keeps the backtested overall level."""
@@ -136,7 +148,7 @@ class Watcher:
         tg = books.latest_team_goals(game["home"], game["away"])
         if not tg or team not in tg:
             return 1.0, None
-        model_mu = self.model.team_goals(team, opp, opp_goalie)
+        model_mu = self.model.team_goals(team, opp, lu.get("opp_goalie"), lu.get("home"), lu.get("b2b"))
         mkt = tg[team]
         key = (self.day, team)
         rows = []
@@ -216,6 +228,8 @@ class Watcher:
         out = []
         for t in (game["away"], game["home"]):
             lu = self.prepare(t)
+            if lu.get("b2b"):
+                out.append(f"{t} back-to-back")
             g = lu.get("opp_goalie")
             if g:
                 adj = self.model.goalie_adj(lu["opp"], g)

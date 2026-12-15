@@ -178,6 +178,9 @@ Expected points = λ_EV + λ_PP + λ_other, then P(1+) = 1 − e^(−λ) (Poisso
   shot), both shrunk toward the league with 1,500 pseudo-shots. The starter comes from the line news
   (Daily Faceoff "g1"). The team's usual goalies are already in its defence rating, so only the
   difference counts. Data: `nhlmodel/goalies.py`, cached in `data/goalies.json`.
+- **Home ice and back-to-backs**: × 1.018 at home, × 0.982 away; × 0.936 on the second night of a
+  back-to-back, × 1.012 otherwise (keeps the average level). The opponent being on a back-to-back
+  showed no effect beyond its backup goalie, which the goalie factor already covers.
 - **Market team goals**: Betano's team totals (over/under 1.5/2.5/3.5 goals per team) give the market's
   expected goals for each team. Divided by the model's own expected team goals and by the average of
   that ratio over the logged games, it scales the team's players by that factor^`TG_WEIGHT` (0.5,
@@ -228,7 +231,14 @@ Opponent goalie (actual starter; 1,500 pseudo-shots), log loss, all players:
 | no goalie factor | 0.59441 | 0.59618 |
 | goalie factor | **0.59406** | **0.59615** |
 
-A small gain, as expected: a goalie's save rate is mostly noise over a few hundred shots, so it is shrunk hard.
+Home ice and back-to-backs (fitted on 2025-26, tested on Nov–Dec 2026), log loss:
+
+| | Jan–Mar 2026 (in fit) | Nov–Dec 2026 (test) | Nov–Dec 2026, teams on a back-to-back (n=1,523) |
+|---|---|---|---|
+| without | 0.59406 | 0.59615 | 0.55585 |
+| with | **0.59401** | **0.59559** | **0.55304** |
+
+Goalie factor: a small gain, as expected: a goalie's save rate is mostly noise over a few hundred shots, so it is shrunk hard.
 
 Market team goals: there are no historical team-total prices to backtest with, so `TG_WEIGHT = 0.5`
 is a cautious start. Every price the watcher reads is logged. After a few weeks,
@@ -244,6 +254,5 @@ line rushes before the game but isn't identical to it.
 
 ## Not in the model yet
 
-- Home ice and back-to-backs as model terms (covered indirectly by the market team-goals factor)
 - Team-specific slot TOI
 - Live odds (step 3) and the line-news feed (step 2)
