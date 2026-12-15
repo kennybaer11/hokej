@@ -111,7 +111,7 @@ Run it for 4–6 weeks before betting real money. Daily routine:
    ```powershell
    py -m nhlmodel watch
    ```
-   On a line change it reads Fortuna, shows a toast, and logs PICKs to `data/paper_bets.csv`.
+   On a line change it reads Fortuna, sends a Telegram message, and logs PICKs to `data/paper_bets.csv`.
    About 10 minutes before each faceoff it saves Fortuna's closing prices.
 2. **On an alert:** open Sazkabet (and Betano if the player is listed), copy the points market, then run
    leave `py -m nhlmodel paste --watch` open and just Ctrl+A, Ctrl+C. That logs Sazkabet/Chance PICKs too.

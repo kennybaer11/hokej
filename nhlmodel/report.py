@@ -71,8 +71,8 @@ def telegram(html_text, log=print):
 
 
 def notify(title, body, log=print, html_text=None):
-    """Windows toast always; Telegram too when html_text is given."""
-    toast(title, body, log)
+    """Telegram only (Windows toasts switched off on request; toast() is kept for manual use).
+    Changes with no mover and no pick have no html_text: those go to the log only."""
     if html_text:
         telegram(html_text, log)
 
