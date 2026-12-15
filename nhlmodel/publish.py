@@ -37,11 +37,12 @@ CREATE TABLE IF NOT EXISTS hockey.tip (
     settled_at    timestamptz,
     placed        boolean NOT NULL DEFAULT false
 );
+ALTER TABLE hockey.tip ADD COLUMN IF NOT EXISTS stake integer;  -- 0-10 rating, 10 = 1 unit
 """
 
 COLS = ["key", "event_id", "created", "kickoff", "team", "opp", "player", "player_id", "side", "line", "book",
         "price", "p_model", "p_market", "ev", "reason", "status", "pts", "won", "pnl", "close_price", "clv",
-        "close_p", "ev_close"]
+        "close_p", "ev_close", "stake"]
 
 
 def _num(v):
@@ -64,6 +65,7 @@ def _row(r):
         "pnl": _num(r["profit"]) if status == "settled" else None,
         "close_price": _num(r["close_price"]), "clv": _num(r["clv"]),
         "close_p": _num(r["close_p_novig"]), "ev_close": _num(r["ev_at_close"]),
+        "stake": int(r["stake"]) if r.get("stake") not in ("", None) else None,
     }
 
 

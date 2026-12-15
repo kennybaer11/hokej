@@ -91,8 +91,12 @@ Get-CimInstance Win32_Process -Filter "name='pythonw.exe'" | Where-Object { $_.C
 
 Telegram messages use the same bot and chat as the football, tennis and CS2 tips, with 🏒 in front.
 Only new paper picks are sent (from the watcher and from `paste`), one short block each: player,
-bet, price and book, game, EV, and **min**, the lowest price that still has 3% value (if the price
+bet, price and book, **stake** (Vklad N/10, tenths of a unit), EV, game, and **min**, the lowest price that still has 3% value (if the price
 has dropped, bet only at or above it). Line changes without a pick go to `data/alerts.log` only.
+
+Stake uses the same rule as the other sports on betken.cz: quarter Kelly, with 0 to 25% of the bankroll
+mapped onto 0 to 10, capped by how many hockey picks have settled (fewer than 10: 1/10; 25: 2;
+50: 3; 100: 5; 200: 7; then 10). So every pick is 1/10 until the record says otherwise.
 `py -m nhlmodel telegram-test` sends a test message.
 
 Paper picks are mirrored into the betken.cz database (`hockey.tip`) and shown at

@@ -14,7 +14,50 @@ from .model import american
 
 PAPER = DATA / "paper_bets.csv"
 PAPER_FIELDS = ["logged_at", "event_id", "commence", "team", "opp", "player", "player_id", "market", "side",
-                "point", "book", "price", "model_p", "market_p", "ev", "reason", "lines_updated"]
+                "point", "book", "price", "model_p", "market_p", "ev", "reason", "lines_updated", "stake"]
+RESULTS = DATA / "paper_results.csv"
+
+# Stake rating 0-10, the same rule as the other sports on betken.cz (posession model.stake_rating):
+# quarter Kelly mapped 0 -> 0.25 of bankroll onto 0 -> 10, capped by how many picks have been
+# settled. 10/10 = 1 unit, so N/10 = N tenths of a unit.
+KELLY_FRACTION = 0.25
+EVIDENCE_LADDER = ((10, 1), (25, 2), (50, 3), (100, 5), (200, 7), (10 ** 9, 10))
+
+
+def n_settled():
+    if not RESULTS.exists():
+        return 0
+    with open(RESULTS, encoding="utf-8", newline="") as f:
+        return sum(1 for r in csv.DictReader(f) if r.get("status") in ("win", "loss"))
+
+
+def stake_rating(p, price, settled=None):
+    b = price - 1
+    if b <= 0 or p * price <= 1:
+        return 0
+    f = (p * b - (1 - p)) / b * KELLY_FRACTION
+    score = max(1, min(10, round(f / 0.025)))
+    settled = n_settled() if settled is None else settled
+    cap = next(c for limit, c in EVIDENCE_LADDER if settled < limit)
+    return min(score, cap)
+
+
+def _migrate_paper():
+    """Add columns that were introduced later (stake) to an existing paper_bets.csv."""
+    if not PAPER.exists():
+        return
+    with open(PAPER, encoding="utf-8", newline="") as f:
+        rd = csv.DictReader(f)
+        if rd.fieldnames == PAPER_FIELDS:
+            return
+        rows = list(rd)
+    for r in rows:
+        if not r.get("stake"):
+            r["stake"] = stake_rating(float(r["model_p"]), float(r["price"]), 0)
+    with open(PAPER, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, PAPER_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
 
 
 def p_over(lam, point):
@@ -102,6 +145,7 @@ def log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
     """Append new picks (see is_pick) to data/paper_bets.csv (once per event/player/side/line).
     Returns the newly logged rows."""
     seen = set()
+    _migrate_paper()
     if PAPER.exists():
         with open(PAPER, encoding="utf-8", newline="") as f:
             seen = {(x["event_id"], x["player_id"], x["side"], x["point"]) for x in csv.DictReader(f)}
@@ -109,6 +153,9 @@ def log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
            and (event["id"], str(r["player_id"]), r["side"], str(r["point"])) not in seen]
     if not new:
         return []
+    settled = n_settled()
+    for r in new:
+        r["stake"] = stake_rating(r["model_p"], r["price"], settled)
     write_head = not PAPER.exists()
     with open(PAPER, "a", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, PAPER_FIELDS)
@@ -121,5 +168,6 @@ def log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
                         "point": r["point"], "book": r["book"], "price": r["price"],
                         "model_p": round(r["model_p"], 4),
                         "market_p": round(r["market_p"], 4) if r["market_p"] is not None else "",
-                        "ev": round(r["ev"], 4), "reason": reason, "lines_updated": lines_updated or ""})
+                        "ev": round(r["ev"], 4), "reason": reason, "lines_updated": lines_updated or "",
+                        "stake": r["stake"]})
     return new

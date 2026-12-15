@@ -377,8 +377,8 @@ def picks_text(rows, game, min_ev=0.03):
             if r["side"] == "over" else "bez bodu"
         out.append(f"🏒 <b>{e(r['player'])}</b> {e(bet)} @ <b>{r['price']:.2f}</b> "
                    f"{BOOK_NAMES.get(r['book'], r['book'])}\n"
-                   f"{e(r['team'])} vs {e(opp)} {_local(game['start'])} · EV {r['ev']:+.0%} · "
-                   f"min {(1 + min_ev) / r['model_p']:.2f}")
+                   f"Vklad <b>{r.get('stake', 1)}/10</b> · EV {r['ev']:+.0%} · min {(1 + min_ev) / r['model_p']:.2f}\n"
+                   f"{e(r['team'])} vs {e(opp)} {_local(game['start'])}")
     return "\n\n".join(out)
 
 
