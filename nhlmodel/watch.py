@@ -323,8 +323,10 @@ class Watcher:
         now = datetime.now(timezone.utc)
         return [t for t, (_, g) in self.teams.items() if _utc(g["start"]) > now and g["state"] in ("FUT", "PRE")]
 
-    def closing_snapshots(self, minutes=10):
-        """Save prices once per game in the last `minutes` before faceoff (closing line for CLV)."""
+    def closing_snapshots(self, minutes=15):
+        """Save prices once per game in the last `minutes` before faceoff (closing line for CLV).
+        A game counts as done only when some book answered, so a network drop is retried until
+        faceoff. Called between team checks too, so a slow round can't skip the window."""
         if not self.has_prices():
             return
         now = datetime.now(timezone.utc)
@@ -332,9 +334,14 @@ class Watcher:
             start = _utc(g["start"])
             if g["id"] in self.closed or not (now < start <= now + timedelta(minutes=minutes)):
                 continue
-            self.closed.add(g["id"])
-            _, notes = self.game_offers(g, "closing")
-            self.log(f"[{datetime.now():%H:%M:%S}] closing prices {g['away']} @ {g['home']}: " + "; ".join(notes))
+            try:
+                offers, notes = self.game_offers(g, "closing")
+            except Exception as e:
+                offers, notes = None, [f"error {e}"]
+            if offers:
+                self.closed.add(g["id"])
+            self.log(f"[{datetime.now():%H:%M:%S}] closing prices {g['away']} @ {g['home']}: " + "; ".join(notes)
+                     + ("" if offers else " - will retry"))
 
     def run(self, interval=120, once=False, gap=1.5):
         self.log(f"Watching {self.day}: {len(self.slate)} games. Model fit through {self.model.ref}. "
@@ -356,6 +363,7 @@ class Watcher:
                     out = f"[{datetime.now():%H:%M:%S}] {team}: error {e}"
                 if out:
                     self.log(out + "\n")
+                self.closing_snapshots()
                 time.sleep(gap)
             self.closing_snapshots()
             if once:
@@ -378,7 +386,7 @@ def picks_text(rows, game, min_ev=0.03):
         else:
             bet = "bez bodu" if n == 1 else f"max {n - 1} bod" if n == 2 else f"max {n - 1} body"
         name = e(BOOK_NAMES.get(r["book"], r["book"]))
-        url = books.match_link(r["book"], r["team"], r["opp"])
+        url = books.match_link(r["book"], game["home"], game["away"])
         book = f'<a href="{e(url)}">{name}</a>' if url else name
         out.append(f"🏒 <b>{e(r['player'])}</b> {e(bet)} @ <b>{r['price']:.2f}</b> {book}\n"
                    f"Vklad <b>{r.get('stake', 1)}/10</b> · EV {r['ev']:+.0%} · min {(1 + min_ev) / r['model_p']:.2f}\n"
@@ -388,7 +396,10 @@ def picks_text(rows, game, min_ev=0.03):
 
 def send_picks(rows, game, min_ev=0.03, log=print):
     from .report import telegram
-    telegram(picks_text(rows, game, min_ev), log)
+    try:
+        telegram(picks_text(rows, game, min_ev), log)
+    except Exception as e:  # never let the message stop the pick being published
+        log(f"Telegram pick message failed: {e!r}")
 
 
 def telegram_text(team, opp, game, changes, flagged, best, min_ev=0.03):
@@ -567,10 +578,54 @@ def keep_awake(log=print):
         log(f"Keep-awake failed: {e}")
 
 
+SETTLE_AFTER_H = 3.5  # a game is usually final ~2.5 h after faceoff; shift data follows soon after
+
+
+def _pick_key(r):
+    return f"{r['event_id']}|{r['player_id']}|{r['side']}|{r['point']}"
+
+
+def settle_due(settled, log=print):
+    """Settle paper picks whose faceoff was SETTLE_AFTER_H+ hours ago and are not settled yet:
+    download newly finished games, re-settle, publish to betken.cz. `settled` (a set of pick keys)
+    remembers what is done, so a quiet call costs one small CSV read. Never raises."""
+    import csv
+    from . import publish, settle
+    try:
+        if not settle.PAPER.exists():
+            return
+        with open(settle.PAPER, encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+        cut = datetime.now(timezone.utc) - timedelta(hours=SETTLE_AFTER_H)
+        due = [r for r in rows if _pick_key(r) not in settled
+               and datetime.fromisoformat(r["commence"].replace("Z", "+00:00")) < cut]
+        if not due:
+            return
+        ingest.update([ingest.current_season()], log=lambda *a: None)
+        out = settle.settle()
+        new = [r for r in out if r["status"] in ("win", "loss", "void") and _pick_key(r) not in settled]
+        settled.update(_pick_key(r) for r in out if r["status"] in ("win", "loss", "void"))
+        if not new:
+            return
+        log(f"[{datetime.now():%H:%M}] settled {len(new)} pick(s):")
+        for r in new:
+            pnl = f"{float(r['profit']):+.2f}u" if r["profit"] != "" else ""
+            log(f"  {r['player']:<22} {r['side']} {r['point']} @ {r['price']}  {r['status']:<4} "
+                f"pts={r['pts']}  {pnl}" + (f"  CLV {float(r['clv']):+.1%}" if r["clv"] != "" else ""))
+        done = [r for r in out if r["status"] in ("win", "loss")]
+        clv = [float(r["clv"]) for r in done if r["clv"] != ""]
+        log(f"paper so far: {len(done)} settled, profit {sum(float(r['profit']) for r in done):+.2f}u"
+            + (f", mean CLV {sum(clv) / len(clv):+.1%} (n={len(clv)})" if clv else ""))
+        publish.safe_push(log=log)
+    except Exception as e:
+        log(f"[{datetime.now():%H:%M}] settle error: {e!r}")
+
+
 def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6, log=print, clipboard=True):
     """Watch every NHL day, one after another, until stopped. After the last faceoff of a day it
-    settles finished paper picks, then sleeps until wake_hour_et (US Eastern) of the next day -
-    lines news usually appears around morning skates, ~11:00-13:00 ET (17:00-19:00 CET)."""
+    sleeps until wake_hour_et (US Eastern) of the next day - lines news usually appears around
+    morning skates, ~11:00-13:00 ET (17:00-19:00 CET). Paper picks are settled as their games
+    finish (settle_due, every 30 minutes while sleeping and at each new day)."""
     import socket
     lock = socket.socket()
     try:
@@ -578,8 +633,8 @@ def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6
     except OSError:
         log(f"[{datetime.now():%Y-%m-%d %H:%M}] another watcher is already running - exiting")
         return
-    from . import settle
     keep_awake(log)
+    settled = set()
     if clipboard:  # Sazkabet / Chance markets copied on this PC: picks go to Telegram
         import threading
         threading.Thread(target=clip_watch, kwargs={"min_ev": min_ev, "log": log, "quiet": True},
@@ -589,19 +644,12 @@ def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6
         day = nhl_today()
         try:
             log(f"\n===== {datetime.now():%Y-%m-%d %H:%M} new day {day} =====")
+            settle_due(settled, log)
             w = Watcher(day=day, min_ev=min_ev, fortuna=fortuna, betano=betano, log=log)
             try:
                 w.run(interval=interval)
             finally:
                 w.close()
-            rows = settle.settle()
-            from . import publish
-            publish.safe_push(log=log)
-            done = [r for r in rows if r["status"] in ("win", "loss")]
-            if done:
-                clv = [float(r["clv"]) for r in done if r["clv"] != ""]
-                log(f"paper so far: {len(done)} settled, profit {sum(float(r['profit']) for r in done):+.2f}u"
-                    + (f", mean CLV {sum(clv) / len(clv):+.1%} (n={len(clv)})" if clv else ""))
         except Exception as e:  # network down at startup etc.: retry in 10 minutes
             log(f"[{datetime.now():%H:%M:%S}] watcher error: {e!r} - retrying in 10 min")
             time.sleep(600)
@@ -612,7 +660,11 @@ def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6
         nxt = (et + timedelta(days=1)).replace(hour=wake_hour_et, minute=0, second=0, microsecond=0)
         secs = (nxt - et).total_seconds()
         log(f"[{datetime.now():%H:%M}] done for {day}; next check {datetime.now() + timedelta(seconds=secs):%a %H:%M}")
+        last = 0.0
         while secs > 0:  # short naps so a sleep/hibernate of the PC doesn't push the wake-up late
+            if time.monotonic() - last > 1800:
+                last = time.monotonic()
+                settle_due(settled, log)
             time.sleep(min(secs, 300))
             secs = (nxt - (datetime.now(timezone.utc) - timedelta(hours=5))).total_seconds()
 

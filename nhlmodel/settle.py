@@ -105,10 +105,17 @@ def _quote(offer_map, player, point):
     return next((d for d in offer_map[hit[0]] if float(d["point"]) == float(point)), None)
 
 
+CLOSE_WINDOW = timedelta(minutes=60)
+
+
 def closing(row, snaps):
     """(closing quote dict, snapshot file) for the pick's book, or (None, None)."""
     start, picked = _ts(row["commence"]), _local_ts(row["logged_at"])
-    cands = sorted((s for s in snaps if s[1] == row["book"] and picked < s[0] <= start), key=lambda s: s[0])
+    # only a price read in the last CLOSE_WINDOW before faceoff is a closing price: an older
+    # snapshot (e.g. the one the pick came from) would make CLV a meaningless 0%
+    first = start - CLOSE_WINDOW
+    cands = sorted((s for s in snaps if s[1] == row["book"] and max(picked, first) < s[0] <= start),
+                   key=lambda s: s[0])
     for when, _, offer_map, name in reversed(cands):
         q = _quote(offer_map, row["player"], row["point"])
         if q and q.get(row["side"]):

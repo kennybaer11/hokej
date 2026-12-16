@@ -400,6 +400,21 @@ class Betano:
         pass
 
 
+def _kill_playwright_driver():
+    """Kill this process's Playwright driver (node.exe child) and its browsers."""
+    import os
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"(Get-CimInstance Win32_Process -Filter \"ParentProcessId={os.getpid()} AND Name='node.exe'\").ProcessId"],
+            capture_output=True, text=True, timeout=60, creationflags=flags).stdout
+        for pid in out.split():
+            subprocess.run(["taskkill", "/F", "/T", "/PID", pid], capture_output=True, timeout=30, creationflags=flags)
+    except Exception:
+        pass
+
+
 # ---------------- Fortuna reader ----------------
 class Fortuna:
     LIST = "https://www.ifortuna.cz/sazeni/hokej/usa-3/nhl"
@@ -415,12 +430,20 @@ class Fortuna:
         self._last = 0.0
         self._links = {}
 
-    def close(self):
+    def close(self, timeout=60):
+        """Close the browser. If that hangs (it did once after a network drop, and blocked the
+        night's settlement), a watchdog kills the Playwright driver so the call returns."""
+        import threading
+        dog = threading.Timer(timeout, _kill_playwright_driver)
+        dog.daemon = True
+        dog.start()
         try:
             self._browser.close()
             self._pw.stop()
         except Exception:
             pass
+        finally:
+            dog.cancel()
 
     def _goto(self, page, url):
         wait = self.CRAWL_DELAY - (time.monotonic() - self._last)
