@@ -260,6 +260,14 @@ is a cautious start. Every price the watcher reads is logged. After a few weeks,
 `py -m nhlmodel teamgoals` compares model-only, market-only and blends against the goals actually
 scored and names the best weight.
 
+Model vs market: picks alone are far too few to judge the model, so every player a book quotes
+both ways (Betano over/under, Sazkabet yes/no when copied) is logged to `data/model_market.csv`
+with the model's chance next to the no-vig market chance, also at the closing read.
+`py -m nhlmodel compare` scores them on finished games: market vs model vs blends (how much of
+the model's disagreement is worth keeping), the line weight replayed from 0 to 1 (should line
+changes count more or less than 0.5?), the role-changed players, and the rows where the model
+disagrees by 5+ points. Read it after a week or two (a few hundred rows).
+
 Calibration: the raw model was too compressed. Depth players were about 3 points too high and stars too low.
 It is corrected with λ_cal = 1.12 · λ^1.2, fitted on Jan–Mar 2026 and checked on Nov–Dec 2026. On
 the check period every probability bucket is within 1–2 points, and the 2+ points rate matches

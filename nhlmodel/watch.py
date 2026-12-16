@@ -222,6 +222,7 @@ class Watcher:
         """Fetch prices for a game and evaluate both teams. Returns (notes, rows)."""
         offer_map, notes = self.game_offers(game, tag)
         rows = self.evaluate_game(game, offer_map) if offer_map else []
+        log_model_market(rows, game, tag)
         return notes + self.context_notes(game), rows
 
     def context_notes(self, game):
@@ -336,6 +337,11 @@ class Watcher:
                 continue
             try:
                 offers, notes = self.game_offers(g, "closing")
+                if offers:  # model next to the closing prices: the best-informed market
+                    try:
+                        log_model_market(self.evaluate_game(g, offers), g, "closing")
+                    except Exception as e:
+                        notes.append(f"model-vs-market log failed: {e}")
             except Exception as e:
                 offers, notes = None, [f"error {e}"]
             if offers:
@@ -372,6 +378,42 @@ class Watcher:
 
 
 BOOK_NAMES = {"sazka": "Sazkabet", "fortuna": "Fortuna", "betano": "Betano", "chance": "Chance"}
+
+
+MODEL_MARKET = edges.PAPER.parent / "model_market.csv"
+MM_FIELDS = ["logged_at", "event_id", "commence", "tag", "team", "player", "player_id", "slot", "pp", "point",
+             "book", "over", "under", "market_p", "model_p", "lam", "lam_base", "role_diff"]
+
+
+def log_model_market(rows, game, tag):
+    """One row per player, line and two-way book (over AND under quoted, so a no-vig chance exists):
+    the model's chance next to the market's. `py -m nhlmodel compare` scores them on finished games.
+    lam / lam_base (with / without the reported lines) let it replay other line weights."""
+    import csv
+    out = []
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for r in rows:
+        if r["side"] != "over":
+            continue
+        for book, o, u in r.get("two_way", []):
+            out.append({"logged_at": now, "event_id": _event(game)["id"], "commence": game["start"], "tag": tag,
+                        "team": r["team"], "player": r["player"], "player_id": r["player_id"], "slot": r["slot"],
+                        "pp": r["pp"], "point": r["point"], "book": book, "over": o, "under": u,
+                        "market_p": round((1 / o) / (1 / o + 1 / u), 4), "model_p": round(r["model_p"], 4),
+                        "lam": round(r["lam"], 4), "lam_base": round(r["lam_base"], 4),
+                        "role_diff": round(r["role_diff"], 4)})
+    if not out:
+        return
+    new = not MODEL_MARKET.exists()
+    with _mm_lock, open(MODEL_MARKET, "a", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, MM_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerows(out)
+
+
+import threading as _threading  # noqa: E402
+_mm_lock = _threading.Lock()  # the clipboard thread logs too
 
 
 def picks_text(rows, game, min_ev=0.03):
@@ -487,6 +529,8 @@ def paste(w, team, text, min_ev=0.03, log_picks=True, log=print):
         log_picks = False
     books.save_snapshot(book, game["home"], game["away"], offer_map, "paste", raw=text)
     rows = w.evaluate_game(game, offer_map)
+    if log_picks:  # only pre-game prices belong in the model-vs-market record
+        log_model_market(rows, game, "paste")
     out = [f"{book}: {len(offer_map)} players read  ({game['away']} @ {game['home']}, faceoff {_local(game['start'])})",
            edges.format_rows(rows, min_ev=None, limit=25)]
     if log_picks:

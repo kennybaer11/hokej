@@ -91,6 +91,8 @@ def evaluate(model, proj_rows, offer_map, teams):
                     "market_p": (mkt if side == "over" else 1 - mkt) if mkt is not None else None,
                     "book": best["book"], "price": best[side], "ev": p * best[side] - 1,
                     "n_books": len(quotes), "role_diff": r["lines"]["p1"] - r["base"]["p1"],
+                    "lam": lam, "lam_base": r["base"]["lam"],
+                    "two_way": [(d["book"], d["over"], d["under"]) for d in ls if d["over"] and d["under"]],
                 })
     return sorted(out, key=lambda x: -x["ev"])
 
