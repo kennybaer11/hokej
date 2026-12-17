@@ -68,6 +68,7 @@ class Watcher:
             self.teams[g["away"]] = (g["home"], g)
         self.latest = {}  # team -> latest reported lineup (ids)
         self.closed = set()
+        self._last_refresh = 0.0
         self._events = None
         try:
             self.odds = odds.OddsClient(regions=regions, log=log)
@@ -349,7 +350,37 @@ class Watcher:
             self.log(f"[{datetime.now():%H:%M:%S}] closing prices {g['away']} @ {g['home']}: " + "; ".join(notes)
                      + ("" if offers else " - will retry"))
 
-    def run(self, interval=120, once=False, gap=1.5):
+    REFRESH_EVERY = 45 * 60  # seconds between price re-reads of games with open picks
+
+    def open_pick_games(self):
+        """Games on this slate, not started yet, with an open paper pick."""
+        import csv
+        if not edges.PAPER.exists():
+            return []
+        with open(edges.PAPER, encoding="utf-8", newline="") as f:
+            ids = {r["event_id"] for r in csv.DictReader(f)}
+        now = datetime.now(timezone.utc)
+        return [g for g in self.slate if _event(g)["id"] in ids and _utc(g["start"]) > now]
+
+    def refresh_open_picks(self):
+        """Re-read Fortuna / Betano for games with open picks every REFRESH_EVERY. If the PC is shut
+        down before faceoff, the last refresh is the best closing price there is (settle uses it
+        and records how many minutes before faceoff it was taken)."""
+        if not self.has_prices() or time.monotonic() - self._last_refresh < self.REFRESH_EVERY:
+            return
+        self._last_refresh = time.monotonic()
+        for g in self.open_pick_games():
+            if g["id"] in self.closed:
+                continue
+            try:
+                notes, _ = self.game_edges(g, "refresh")
+                self.log(f"[{datetime.now():%H:%M:%S}] refreshed prices {g['away']} @ {g['home']}: "
+                         + "; ".join(n for n in notes if "players" in n or "error" in n or "market" in n))
+            except Exception as e:
+                self.log(f"[{datetime.now():%H:%M:%S}] refresh {g['away']} @ {g['home']} failed: {e}")
+
+    def run(self, interval=120, once=False, gap=1.5, tick=None):
+        """tick: called once per round (the watcher settles finished picks with it)."""
         self.log(f"Watching {self.day}: {len(self.slate)} games. Model fit through {self.model.ref}. "
                  f"Alerts -> {ALERTS}")
         self.log(f"Prices: Fortuna {'on' if self.use_fortuna else 'off'}; Betano {'on' if self.betano else 'off'}; Odds API "
@@ -372,6 +403,9 @@ class Watcher:
                 self.closing_snapshots()
                 time.sleep(gap)
             self.closing_snapshots()
+            self.refresh_open_picks()
+            if tick:
+                tick()
             if once:
                 return
             time.sleep(interval)
@@ -629,6 +663,16 @@ def _pick_key(r):
     return f"{r['event_id']}|{r['player_id']}|{r['side']}|{r['point']}"
 
 
+def _already_settled():
+    import csv
+    from . import settle
+    try:
+        with open(settle.RESULTS, encoding="utf-8", newline="") as f:
+            return {_pick_key(r) for r in csv.DictReader(f) if r.get("status") in ("win", "loss", "void")}
+    except (OSError, KeyError):
+        return set()
+
+
 def settle_due(settled, log=print):
     """Settle paper picks whose faceoff was SETTLE_AFTER_H+ hours ago and are not settled yet:
     download newly finished games, re-settle, publish to betken.cz. `settled` (a set of pick keys)
@@ -678,7 +722,7 @@ def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6
         log(f"[{datetime.now():%Y-%m-%d %H:%M}] another watcher is already running - exiting")
         return
     keep_awake(log)
-    settled = set()
+    settled = _already_settled()  # after a restart (PC shut down overnight) don't re-report old picks
     if clipboard:  # Sazkabet / Chance markets copied on this PC: picks go to Telegram
         import threading
         threading.Thread(target=clip_watch, kwargs={"min_ev": min_ev, "log": log, "quiet": True},
@@ -691,7 +735,13 @@ def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6
             settle_due(settled, log)
             w = Watcher(day=day, min_ev=min_ev, fortuna=fortuna, betano=betano, log=log)
             try:
-                w.run(interval=interval)
+                last_settle = [time.monotonic()]
+
+                def tick():  # settle last night's picks during the day too (PC may have been off)
+                    if time.monotonic() - last_settle[0] > 1800:
+                        last_settle[0] = time.monotonic()
+                        settle_due(settled, log)
+                w.run(interval=interval, tick=tick)
             finally:
                 w.close()
         except Exception as e:  # network down at startup etc.: retry in 10 minutes

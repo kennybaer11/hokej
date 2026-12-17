@@ -114,6 +114,13 @@ betken.cz shows the same link next to each pick (column `url` in `hockey.tip`, f
 The watcher asks Windows not to sleep while it runs (also on battery). Closing the lid still
 sleeps unless the lid action is "Do nothing".
 
+Shutting the PC down at night is fine. Through the evening the watcher re-reads Fortuna and Betano
+every 45 minutes for games with open picks. If the PC is off at faceoff, the last of those reads
+(taken at most 6 h before faceoff) stands in as the closing price. `close_min_before` in
+`paper_results.csv` records how early it was, and the report lists these early closes separately.
+After the next logon the scheduled task starts the watcher again (within a minute). It settles
+last night's picks once their games have finished, without re-reporting picks settled before.
+
 Stake uses the same rule as the other sports on betken.cz: quarter Kelly, with 0 to 25% of the bankroll
 mapped onto 0 to 10, capped by how many hockey picks have settled (fewer than 10: 1/10; 25: 2;
 50: 3; 100: 5; 200: 7; then 10). So every pick is 1/10 until the record says otherwise.

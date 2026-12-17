@@ -106,25 +106,30 @@ def _quote(offer_map, player, point):
 
 
 CLOSE_WINDOW = timedelta(minutes=60)
+MIN_AFTER_PICK = timedelta(minutes=15)
+MAX_EARLY_CLOSE = timedelta(hours=6)  # an older read says too little about the close
 
 
 def closing(row, snaps):
-    """(closing quote dict, snapshot file) for the pick's book, or (None, None)."""
+    """(closing quote dict, snapshot file, minutes before faceoff) for the pick's book, or
+    (None, None, None). The price read in the last CLOSE_WINDOW before faceoff is the closing
+    price. When there is none (PC shut down for the night), the last price read at least
+    MIN_AFTER_PICK after the pick stands in - an earlier close, so its minutes are recorded.
+    The snapshot the pick came from never counts: it would make CLV a meaningless 0%."""
     start, picked = _ts(row["commence"]), _local_ts(row["logged_at"])
-    # only a price read in the last CLOSE_WINDOW before faceoff is a closing price: an older
-    # snapshot (e.g. the one the pick came from) would make CLV a meaningless 0%
-    first = start - CLOSE_WINDOW
-    cands = sorted((s for s in snaps if s[1] == row["book"] and max(picked, first) < s[0] <= start),
+    cands = sorted((s for s in snaps if s[1] == row["book"]
+                    and max(picked + MIN_AFTER_PICK, start - MAX_EARLY_CLOSE) <= s[0] <= start),
                    key=lambda s: s[0])
     for when, _, offer_map, name in reversed(cands):
         q = _quote(offer_map, row["player"], row["point"])
         if q and q.get(row["side"]):
-            return q, name
-    return None, None
+            return q, name, round((start - when).total_seconds() / 60)
+    return None, None, None
 
 
 # ---------------- settle + report ----------------
-FIELDS_OUT = ["status", "pts", "profit", "close_price", "clv", "close_p_novig", "ev_at_close", "close_file"]
+FIELDS_OUT = ["status", "pts", "profit", "close_price", "clv", "close_p_novig", "ev_at_close", "close_file",
+              "close_min_before"]
 
 
 def settle():
@@ -141,8 +146,9 @@ def settle():
         key = frozenset((r["team"], r["opp"]))
         if key not in snap_cache:
             snap_cache[key] = _snapshots(r["team"], r["opp"])
-        q, fname = closing(r, snap_cache[key])
+        q, fname, mins = closing(r, snap_cache[key])
         r["close_price"] = r["clv"] = r["close_p_novig"] = r["ev_at_close"] = r["close_file"] = ""
+        r["close_min_before"] = "" if mins is None else mins
         if q:
             cp = q[r["side"]]
             r["close_price"], r["clv"], r["close_file"] = cp, price / cp - 1, fname
@@ -184,6 +190,11 @@ def report(rows, log=print):
             f"ROI {roi:+.1%}" + (f" (±{1.96 * se:.1%})" if len(rs) > 1 else ""))
         log(f"  model expected: win rate {_mean([float(r['model_p']) for r in rs]):.3f} vs actual "
             f"{wins / len(rs):.3f};  EV at pick {_mean([float(r['ev']) for r in rs]):+.1%}")
+        early = [float(r["clv"]) for r in rs if r["clv"] != "" and r.get("close_min_before") not in ("", None)
+                 and float(r["close_min_before"]) > CLOSE_WINDOW.total_seconds() / 60]
+        if early:
+            log(f"  of which {len(early)} closed early (PC off before faceoff; last read 1-6 h before): "
+                f"mean {_mean(early):+.1%}")
         if clv:
             log(f"  CLV (n={len(clv)}): mean {_mean(clv):+.1%}, beat the close {sum(c > 0 for c in clv) / len(clv):.0%}, "
                 f"same {sum(c == 0 for c in clv) / len(clv):.0%}"
