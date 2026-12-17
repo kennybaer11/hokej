@@ -14,6 +14,7 @@ has started, then exits.
 import csv
 import hashlib
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -26,6 +27,7 @@ from .books import Betano, Blocked, parse_betano_json
 PRAGUE = ZoneInfo("Europe/Prague")
 SCOREBOARD = "https://json.esports.cz/hokejcz/scoreboard/{d}.json"
 ROSTER = "https://s3-eu-west-1.amazonaws.com/data.onlajny.com/hockey/roster/{season}/{oid}.json"
+COMMENTARY = "https://s3-eu-west-1.amazonaws.com/hokej.cz/match/{season}/full/{hid}.json"
 BETANO_ELH = "/api/sport/ledni-hokej/cesko/extraliga/11763/"
 LINEUP_EVERY, BETANO_EVERY, AFTER_START = 120, 600, timedelta(minutes=20)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36"
@@ -57,7 +59,7 @@ def todays_games(now):
     games = []
     for m in (json.loads(body).get("101") or {}).get("matches", []):
         start = datetime.strptime(f'{m["date"]} {m["time"]}', "%d-%m-%Y %H:%M").replace(tzinfo=PRAGUE)
-        games.append({"oid": m["onlajny_id"], "start": start,
+        games.append({"oid": m["onlajny_id"], "hid": m["hokejcz_id"], "start": start,
                       "game": f'{m["home"]["shortcut"]}-{m["visitor"]["shortcut"]}'})
     return games
 
@@ -75,6 +77,17 @@ def lineup_state(season, oid):
     slots.sort()
     sig = hashlib.md5("|".join(slots).encode()).hexdigest()[:10] if slots else ""
     return st, lm, len(slots), sig
+
+
+def commentary_lineup(season, hid):
+    """When hokej.cz's live commentary posted 'Úvodní sestavy' (None if not yet)."""
+    st, _, body = get(COMMENTARY.format(season=season, hid=hid))
+    if st != 200:
+        return None
+    items = next(iter((json.loads(body).get("comments") or {}).values()), [])
+    times = [it["@attributes"]["written"] for it in items
+             if isinstance(it.get("message"), str) and re.search(r"vodní sestavy|těchto sestav", it["message"], re.I)]
+    return min(times) if times else None
 
 
 def append(path, header, row):
@@ -147,6 +160,18 @@ def main():
                 what = "not published" if st == 404 else f"published, {n} slots" if g["oid"] not in seen or seen[g["oid"]][0] != 200 else f"changed, {n} slots"
                 log(f'{g["game"]}: lineup {what} ({mins} min before faceoff, Last-Modified {lm or "-"})')
                 seen[g["oid"]] = state
+            if ("c", g["hid"]) not in seen:
+                try:
+                    w = commentary_lineup(season, g["hid"])
+                except Exception as e:
+                    log(f'{g["game"]} commentary check failed: {e}')
+                    w = None
+                if w:
+                    seen[("c", g["hid"])] = w
+                    mins = round((g["start"] - now).total_seconds() / 60)
+                    append(LINEUPS, ["ts", "game", "faceoff", "min_before", "http", "last_modified", "slots", "sig"],
+                           [f"{now:%Y-%m-%d %H:%M:%S}", g["game"], f'{g["start"]:%H:%M}', mins, "commentary", w, "", ""])
+                    log(f'{g["game"]}: commentary posted lineups at {w[11:16]} (seen {mins} min before faceoff)')
         if not bt.blocked and time.monotonic() - last_bt >= BETANO_EVERY:
             last_bt = time.monotonic()
             betano_round(bt, now, games)
