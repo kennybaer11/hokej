@@ -136,11 +136,24 @@ def format_rows(rows, min_ev=None, limit=None):
 MIN_ROLE = 0.02  # a pick must be backed by a role change in the same direction (the strategy's thesis)
 
 
-def is_pick(r, min_ev, min_role=MIN_ROLE):
+MIN_ROLE_SHARE = 0.5  # the line change must explain at least half of the gap to the market
+
+
+def is_pick(r, min_ev, min_role=MIN_ROLE, min_share=MIN_ROLE_SHARE):
     """+EV *and* the player's role moved the bet's way (promotion -> over, demotion -> under).
-    Big model-vs-market gaps without a role change are usually model blind spots (trades, injuries)."""
-    backed = r["role_diff"] >= min_role if r["side"] == "over" else r["role_diff"] <= -min_role
-    return r["ev"] >= min_ev and backed
+    Big model-vs-market gaps without a role change are usually model blind spots (trades, injuries).
+    When the market's no-vig chance is known, the role change must also explain at least
+    `min_share` of the model's disagreement with it: a small demotion on top of a big gap means
+    the edge comes from the model's view of the player, not from the line news (e.g. Makar
+    'no point' 15-17 Dec 2026: gap 0.06, role 0.023 - the base model just rates him lower)."""
+    role = r["role_diff"] if r["side"] == "over" else -r["role_diff"]
+    if r["ev"] < min_ev or role < min_role:
+        return False
+    if r.get("market_p") is not None:
+        gap = r["model_p"] - r["market_p"]
+        if gap > 0 and role < min_share * gap:
+            return False
+    return True
 
 
 _paper_lock = __import__("threading").Lock()

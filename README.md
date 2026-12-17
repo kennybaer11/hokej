@@ -71,6 +71,15 @@ price). Turn it off with `--no-fortuna`.
 **PICK** = EV ≥ 3% **and** the player's role change points the same way (promotion → over,
 demotion → under). Only picks go to `data/paper_bets.csv`. Big model-vs-market gaps without a role
 change are usually model blind spots, such as a recent trade (e.g. Larkin DET→MTL) or injury news.
+When the market's no-vig chance is known (Betano, Sazkabet), the role change must also explain at
+least half of the model's gap to it. A small demotion on top of a big gap means the edge comes from
+the model's general view of the player, not the line news. Example: Makar "no point" three times
+on 15–17 Dec 2026, with a gap of 0.06 and a role change of 0.02; he scored 1, 3 and 3 points.
+
+Per-team check (backtest Nov 2025–Apr 2026 + Nov–Dec 2026, actual lineups): every team gains from
+line information. The best line weight per team (0.1–2.1 × the current) is noise: it does not
+follow how often a team reshuffles its lines (correlation 0.2). Colorado sits in the middle and its
+best weight is exactly the current one, so there is no team-specific discount.
 
 ## Running in the background
 
