@@ -1,0 +1,158 @@
+"""Czech Extraliga lineup-timing probe:  py -m nhlmodel.elhprobe
+
+Question it answers: how long before faceoff do Extraliga lines become public, and do the
+books move their player-points prices when they do? Runs on a game day until the last game
+has started, then exits.
+
+- Today's games come from the hokej.cz scoreboard feed (league "101" = Tipsport extraliga).
+- Lines: the public onlajny file behind hokej.cz's "Rozestavení" tab, every 2 minutes.
+  404 = not published yet. A row is written only when something changes (first publication,
+  a player moved), so data/elh_lineups.csv is a timeline.
+- Betano: player-points over/under for the same games every 10 minutes, into
+  data/elh_betano.csv. Same polite reader as the NHL one (it switches itself off if blocked).
+"""
+import csv
+import hashlib
+import json
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from .api import DATA
+from .books import Betano, Blocked, parse_betano_json
+
+PRAGUE = ZoneInfo("Europe/Prague")
+SCOREBOARD = "https://json.esports.cz/hokejcz/scoreboard/{d}.json"
+ROSTER = "https://s3-eu-west-1.amazonaws.com/data.onlajny.com/hockey/roster/{season}/{oid}.json"
+BETANO_ELH = "/api/sport/ledni-hokej/cesko/extraliga/11763/"
+LINEUP_EVERY, BETANO_EVERY, AFTER_START = 120, 600, timedelta(minutes=20)
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36"
+LOG = DATA / "elh_probe.log"
+LINEUPS = DATA / "elh_lineups.csv"
+PRICES = DATA / "elh_betano.csv"
+
+
+def log(msg):
+    line = f"{datetime.now(PRAGUE):%Y-%m-%d %H:%M:%S} {msg}"
+    print(line, flush=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        r = urllib.request.urlopen(req, timeout=30)
+        return r.status, r.headers.get("Last-Modified", ""), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, "", b""
+
+
+def todays_games(now):
+    st, _, body = get(SCOREBOARD.format(d=f"{now:%Y-%m-%d}"))
+    if st != 200:
+        return []
+    games = []
+    for m in (json.loads(body).get("101") or {}).get("matches", []):
+        start = datetime.strptime(f'{m["date"]} {m["time"]}', "%d-%m-%Y %H:%M").replace(tzinfo=PRAGUE)
+        games.append({"oid": m["onlajny_id"], "start": start,
+                      "game": f'{m["home"]["shortcut"]}-{m["visitor"]["shortcut"]}'})
+    return games
+
+
+def lineup_state(season, oid):
+    """(status, last_modified, players with a line slot, signature of who is where)."""
+    st, lm, body = get(ROSTER.format(season=season, oid=oid))
+    if st != 200:
+        return st, lm, 0, ""
+    j = json.loads(body)
+    slots = []
+    for side, ros in (j.get("rosters") or {}).items():
+        for slot, p in (ros or {}).items():
+            slots.append(f'{side}:{slot}:{p.get("surname")}')
+    slots.sort()
+    sig = hashlib.md5("|".join(slots).encode()).hexdigest()[:10] if slots else ""
+    return st, lm, len(slots), sig
+
+
+def append(path, header, row):
+    new = not path.exists()
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(header)
+        w.writerow(row)
+
+
+def betano_round(bt, now, games):
+    try:
+        lg = bt._get(BETANO_ELH)
+    except Blocked:
+        return
+    except Exception as e:  # network hiccup: try next round
+        log(f"betano league page failed: {e}")
+        return
+    events = [e for b in lg.get("blocks", []) for e in b.get("events", [])]
+    for e in events:
+        slug = e.get("url", "")
+        start = datetime.fromtimestamp(e.get("startTime", 0) / 1000, PRAGUE) if e.get("startTime") else None
+        if start and start.date() != now.date():
+            continue
+        try:
+            offers = parse_betano_json(bt._get("/api" + slug))
+        except Blocked:
+            return
+        except Exception as ex:
+            log(f"betano {slug} failed: {ex}")
+            continue
+        mins = round((start - now).total_seconds() / 60) if start else ""
+        n = 0
+        for player, quotes in offers.items():
+            for q in quotes:
+                append(PRICES, ["ts", "slug", "min_before", "player", "line", "over", "under"],
+                       [f"{now:%Y-%m-%d %H:%M}", slug, mins, player, q["point"], q["over"], q["under"]])
+                n += 1
+        log(f"betano {slug.split('/')[2] if slug.count('/') > 2 else slug}: {n} prices, {mins} min before")
+
+
+def main():
+    now = datetime.now(PRAGUE)
+    games = todays_games(now)
+    if not games:
+        log("no Extraliga games today - nothing to probe")
+        return
+    season = now.year if now.month >= 8 else now.year - 1
+    end = max(g["start"] for g in games) + AFTER_START
+    log("probing " + ", ".join(f'{g["game"]} {g["start"]:%H:%M}' for g in games) + f" until {end:%H:%M}")
+    seen = {}
+    bt = Betano(log=log)
+    last_bt = 0.0
+    while datetime.now(PRAGUE) < end:
+        now = datetime.now(PRAGUE)
+        for g in games:
+            if now > g["start"] + AFTER_START:
+                continue
+            try:
+                st, lm, n, sig = lineup_state(season, g["oid"])
+            except Exception as e:
+                log(f'{g["game"]} lineup check failed: {e}')
+                continue
+            state = (st, n, sig)
+            if seen.get(g["oid"]) != state:
+                mins = round((g["start"] - now).total_seconds() / 60)
+                append(LINEUPS, ["ts", "game", "faceoff", "min_before", "http", "last_modified", "slots", "sig"],
+                       [f"{now:%Y-%m-%d %H:%M:%S}", g["game"], f'{g["start"]:%H:%M}', mins, st, lm, n, sig])
+                what = "not published" if st == 404 else f"published, {n} slots" if g["oid"] not in seen or seen[g["oid"]][0] != 200 else f"changed, {n} slots"
+                log(f'{g["game"]}: lineup {what} ({mins} min before faceoff, Last-Modified {lm or "-"})')
+                seen[g["oid"]] = state
+        if not bt.blocked and time.monotonic() - last_bt >= BETANO_EVERY:
+            last_bt = time.monotonic()
+            betano_round(bt, now, games)
+        time.sleep(LINEUP_EVERY)
+    log("all games started - probe done")
+
+
+if __name__ == "__main__":
+    main()
