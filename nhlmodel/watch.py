@@ -701,7 +701,11 @@ def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6
         # sleep until the next NHL day's wake hour
         now = datetime.now(timezone.utc)
         et = now - timedelta(hours=5)
-        nxt = (et + timedelta(days=1)).replace(hour=wake_hour_et, minute=0, second=0, microsecond=0)
+        # the next wake hour still ahead: today's if it is early morning in the US (the watcher
+        # finished late, e.g. after the PC slept), else tomorrow's - never skip a slate
+        nxt = et.replace(hour=wake_hour_et, minute=0, second=0, microsecond=0)
+        if nxt <= et:
+            nxt += timedelta(days=1)
         secs = (nxt - et).total_seconds()
         log(f"[{datetime.now():%H:%M}] done for {day}; next check {datetime.now() + timedelta(seconds=secs):%a %H:%M}")
         last = 0.0

@@ -58,7 +58,7 @@ def run(games, start, end="9999-12-31", min_gp=5, log=print, goalie_starter=True
                     if r["team"] != ab or x is None or m.p[r["id"]]["n"] < min_gp:
                         continue
                     naive = 1 - math.exp(-m.rates(r["id"])["ppg"])
-                    recs.append({"y": int(r["pts"] >= 1), "naive": naive,
+                    recs.append({"y": int(r["pts"] >= 1), "naive": naive, "team": ab, "pid": r["id"], "date": d,
                                  "base": x["base"]["p1"], "lines": x["lines"]["p1"],
                                  "lam": x["lines"]["lam"], "pts": r["pts"], "g_adj": x["g_adj"],
                                  "home": ab == g["home"], "b2b": _prev(d) in played[ab],
