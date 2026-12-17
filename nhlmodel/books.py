@@ -205,7 +205,7 @@ LEAGUE_URL = {  # used when the match page itself is unknown (clipboard books)
     "fortuna": "https://www.ifortuna.cz/sazeni/hokej/usa-3/nhl",
     "betano": "https://www.betano.cz/sport/ledni-hokej/usa/nhl/10118/",
     "sazka": "https://www.allwyn.cz/kurzove-sazky/kurzy/8/292",
-    "chance": "https://www.chance.cz/kurzy",
+    "chance": "https://www.chance.cz/kurzy/ledni-hokej-nhl-23",
 }
 
 
