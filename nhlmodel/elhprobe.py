@@ -131,6 +131,12 @@ def betano_round(bt, now, games):
 
 
 def main():
+    import socket
+    lock = socket.socket()
+    try:  # one probe at a time (it is started both on a schedule and at logon)
+        lock.bind(("127.0.0.1", 47614))
+    except OSError:
+        return
     now = datetime.now(PRAGUE)
     games = todays_games(now)
     if not games:
