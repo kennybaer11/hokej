@@ -20,6 +20,14 @@ from .odds import offers as odds_api_offers
 
 PAPER = DATA / "paper_bets.csv"
 RESULTS = DATA / "paper_results.csv"
+VOIDED = DATA / "paper_void.csv"  # picks withdrawn by hand (a rule bug let them through): event_id, player_id, side, point, why
+
+
+def _voided():
+    if not VOIDED.exists():
+        return set()
+    with open(VOIDED, encoding="utf-8", newline="") as f:
+        return {(x["event_id"], str(x["player_id"]), x["side"], float(x["point"])) for x in csv.DictReader(f)}
 ODDS_DIR = DATA / "odds"
 
 
@@ -137,9 +145,11 @@ def settle():
         return []
     with open(PAPER, encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
-    idx, snap_cache, out = _games_index(), {}, []
+    idx, snap_cache, out, voided = _games_index(), {}, [], _voided()
     for r in rows:
         status, pts = result(r, idx)
+        if (r["event_id"], str(r["player_id"]), r["side"], float(r["point"])) in voided:
+            status = "void"
         price = float(r["price"])
         r["status"], r["pts"] = status, "" if pts is None else pts
         r["profit"] = {"win": price - 1, "loss": -1.0, "void": 0.0}.get(status, "")

@@ -75,6 +75,11 @@ def evaluate(model, proj_rows, offer_map, teams):
         if r is None:
             continue
         lam = r["lines"]["lam"]
+        # 1+ market's no-vig gap: the reference for lines quoted one-sided only (2+, 3+), where the
+        # market's own chance is unknown and the 'line change explains the gap' check would be skipped
+        two05 = [(1 / d["over"]) / (1 / d["over"] + 1 / d["under"])
+                 for d in lines if d["point"] == 0.5 and d["over"] and d["under"]]
+        gap05 = p_over(lam, 0.5) - median(two05) if two05 else None
         for point in sorted({d["point"] for d in lines}):
             ls = [d for d in lines if d["point"] == point]
             po = p_over(lam, point)
@@ -90,7 +95,13 @@ def evaluate(model, proj_rows, offer_map, teams):
                     "pp": r["pp"], "point": point, "side": side, "model_p": p,
                     "market_p": (mkt if side == "over" else 1 - mkt) if mkt is not None else None,
                     "book": best["book"], "price": best[side], "ev": p * best[side] - 1,
+                    "ref_gap": (gap05 if side == "over" else -gap05)
+                    if mkt is None and gap05 is not None and point != 0.5 else None,
                     "n_books": len(quotes), "role_diff": r["lines"]["p1"] - r["base"]["p1"],
+                    # the player's own ice time (seconds) tonight vs his recent usage (line / PP unit moves only,
+                    # not linemate quality): negative = he was moved down
+                    "toi_diff": (r["lines"]["ev_toi"] + r["lines"]["pp_toi"])
+                    - (r["base"]["ev_toi"] + r["base"]["pp_toi"]),
                     "lam": lam, "lam_base": r["base"]["lam"],
                     "two_way": [(d["book"], d["over"], d["under"]) for d in ls if d["over"] and d["under"]],
                 })
@@ -138,6 +149,10 @@ MIN_ROLE = 0.02  # a pick must be backed by a role change in the same direction 
 
 MIN_ROLE_SHARE = 0.5  # the line change must explain at least half of the gap to the market
 
+MIN_TOI_DROP = 30  # seconds (after LINE_WEIGHT): an under needs the player himself moved down (line or PP unit).
+# Unders backed only by linemate changes went 2 of 8, -4.6u, CLV ~0 (15-19 Dec 2026: Makar x3,
+# Nylander x2) - the model fading stars on a teammate's shuffle, not line news.
+
 
 def is_pick(r, min_ev, min_role=MIN_ROLE, min_share=MIN_ROLE_SHARE):
     """+EV *and* the player's role moved the bet's way (promotion -> over, demotion -> under).
@@ -149,10 +164,14 @@ def is_pick(r, min_ev, min_role=MIN_ROLE, min_share=MIN_ROLE_SHARE):
     role = r["role_diff"] if r["side"] == "over" else -r["role_diff"]
     if r["ev"] < min_ev or role < min_role:
         return False
+    if r["side"] == "under" and r.get("toi_diff", 0.0) > -MIN_TOI_DROP:
+        return False
     if r.get("market_p") is not None:
         gap = r["model_p"] - r["market_p"]
-        if gap > 0 and role < min_share * gap:
-            return False
+    else:  # one-sided line (2+, 3+): judge it by the same player's 1+ market (Hagens 2+ 19 Dec 2026)
+        gap = r.get("ref_gap")
+    if gap is not None and gap > 0 and role < min_share * gap:
+        return False
     return True
 
 
