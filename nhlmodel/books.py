@@ -468,8 +468,13 @@ class Fortuna:
         key = (home, away)
         if key not in self._links:
             self._goto(page, self.LIST)
-            hrefs = page.evaluate("() => [...document.querySelectorAll('a')].map(a => a.getAttribute('href'))"
-                                  ".filter(h => h && h.startsWith('/sazeni/hokej/'))")
+            hrefs = []
+            for _ in range(3):  # the list renders late some evenings (19 Dec 2026)
+                hrefs = page.evaluate("() => [...document.querySelectorAll('a')].map(a => a.getAttribute('href'))"
+                                      ".filter(h => h && h.startsWith('/sazeni/hokej/'))")
+                if any(NICK[home] in h and NICK[away] in h for h in hrefs):
+                    break
+                page.wait_for_timeout(3000)
             for h in hrefs:
                 slug = h.rstrip("/").rsplit("/", 1)[-1]
                 for (hh, aa) in [(home, away)]:
@@ -488,6 +493,10 @@ class Fortuna:
                 return {}
             self._goto(page, url)
             self._cookies(page)
+            try:  # the markets render after domcontentloaded; late evenings too slowly (19 Dec 2026)
+                page.get_by_text(self.HEADS[0], exact=True).first.wait_for(timeout=15000)
+            except Exception:
+                pass  # no points market (yet)
             for head in self.HEADS:
                 loc = page.get_by_text(head, exact=True)
                 if loc.count():
