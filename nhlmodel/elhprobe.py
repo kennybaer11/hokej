@@ -65,10 +65,10 @@ def todays_games(now):
 
 
 def lineup_state(season, oid):
-    """(status, last_modified, players with a line slot, signature of who is where)."""
+    """(status, last_modified, players with a line slot, signature of who is where, roster json)."""
     st, lm, body = get(ROSTER.format(season=season, oid=oid))
     if st != 200:
-        return st, lm, 0, ""
+        return st, lm, 0, "", None
     j = json.loads(body)
     slots = []
     for side, ros in (j.get("rosters") or {}).items():
@@ -76,7 +76,7 @@ def lineup_state(season, oid):
             slots.append(f'{side}:{slot}:{p.get("surname")}')
     slots.sort()
     sig = hashlib.md5("|".join(slots).encode()).hexdigest()[:10] if slots else ""
-    return st, lm, len(slots), sig
+    return st, lm, len(slots), sig, j
 
 
 def commentary_lineup(season, hid):
@@ -100,13 +100,15 @@ def append(path, header, row):
 
 
 def betano_round(bt, now, games):
+    """Reads today's Betano player-points prices; returns {match slug: offers}."""
+    got = {}
     try:
         lg = bt._get(BETANO_ELH)
     except Blocked:
-        return
+        return got
     except Exception as e:  # network hiccup: try next round
         log(f"betano league page failed: {e}")
-        return
+        return got
     events = [e for b in lg.get("blocks", []) for e in b.get("events", [])]
     for e in events:
         slug = e.get("url", "")
@@ -116,10 +118,11 @@ def betano_round(bt, now, games):
         try:
             offers = parse_betano_json(bt._get("/api" + slug))
         except Blocked:
-            return
+            return got
         except Exception as ex:
             log(f"betano {slug} failed: {ex}")
             continue
+        got[slug] = offers
         mins = round((start - now).total_seconds() / 60) if start else ""
         n = 0
         for player, quotes in offers.items():
@@ -128,6 +131,7 @@ def betano_round(bt, now, games):
                        [f"{now:%Y-%m-%d %H:%M}", slug, mins, player, q["point"], q["over"], q["under"]])
                 n += 1
         log(f"betano {slug.split('/')[2] if slug.count('/') > 2 else slug}: {n} prices, {mins} min before")
+    return got
 
 
 def main():
@@ -145,7 +149,14 @@ def main():
     season = now.year if now.month >= 8 else now.year - 1
     end = max(g["start"] for g in games) + AFTER_START
     log("probing " + ", ".join(f'{g["game"]} {g["start"]:%H:%M}' for g in games) + f" until {end:%H:%M}")
-    seen = {}
+    seen, movers = {}, {}
+    try:  # paper picks from line changes (nhlmodel/elhpaper.py); the probe runs on without them
+        from . import elhpaper
+        elhpaper.settle(log=log)
+        model = elhpaper.Model(now.date() - timedelta(days=1), log=log)
+    except Exception as e:
+        log(f"elh paper model unavailable: {e}")
+        model = None
     bt = Betano(log=log)
     last_bt = 0.0
     while datetime.now(PRAGUE) < end:
@@ -154,7 +165,7 @@ def main():
             if now > g["start"] + AFTER_START:
                 continue
             try:
-                st, lm, n, sig = lineup_state(season, g["oid"])
+                st, lm, n, sig, ros = lineup_state(season, g["oid"])
             except Exception as e:
                 log(f'{g["game"]} lineup check failed: {e}')
                 continue
@@ -166,6 +177,12 @@ def main():
                 what = "not published" if st == 404 else f"published, {n} slots" if g["oid"] not in seen or seen[g["oid"]][0] != 200 else f"changed, {n} slots"
                 log(f'{g["game"]}: lineup {what} ({mins} min before faceoff, Last-Modified {lm or "-"})')
                 seen[g["oid"]] = state
+                if st == 200 and model and ros and ros.get("rosters"):
+                    home, away = g["game"].split("-")
+                    movers[g["oid"]] = (model.movers(home, ros["rosters"].get("home"))
+                                        + model.movers(away, ros["rosters"].get("guest")))
+                    log(f'{g["game"]}: {len(movers[g["oid"]])} players changed line since their last game')
+                    last_bt = 0.0  # read Betano now, not in up to 10 minutes
             if ("c", g["hid"]) not in seen:
                 try:
                     w = commentary_lineup(season, g["hid"])
@@ -180,7 +197,12 @@ def main():
                     log(f'{g["game"]}: commentary posted lineups at {w[11:16]} (seen {mins} min before faceoff)')
         if not bt.blocked and time.monotonic() - last_bt >= BETANO_EVERY:
             last_bt = time.monotonic()
-            betano_round(bt, now, games)
+            got = betano_round(bt, now, games)
+            for g in games:
+                if movers.get(g["oid"]) and now < g["start"]:
+                    slug = elhpaper.slug_for(g, got)
+                    if slug:
+                        elhpaper.check(g, movers[g["oid"]], slug, got[slug], now, log=log)
         time.sleep(LINEUP_EVERY)
     log("all games started - probe done")
 
