@@ -25,6 +25,22 @@ A_IPP_EV = 8         # on-ice EV goals
 A_IPP_PP = 5         # on-ice PP goals
 B_OTH = 20           # games
 LINE_WEIGHT = 0.5    # fraction of the lineup-implied change to trust (tuned by backtest)
+# The change split in two parts with their own weights (defaults = LINE_WEIGHT, the old behaviour):
+# ice time from the new slot (up / down separately) and the linemates' / PP unit's scoring rate.
+TOI_UP = 0.5
+TOI_DOWN = 0.5
+MATE_WEIGHT = 0.5
+
+
+def blend(base, toi_only, mates_only, both, toi_up=None, toi_down=None, mate=None):
+    """Expected points from the parts of a line change: base + w_t * (ice time part)
+    + w_m * (linemates part) + the interaction scaled by both weights."""
+    toi_up = TOI_UP if toi_up is None else toi_up
+    toi_down = TOI_DOWN if toi_down is None else toi_down
+    mate = MATE_WEIGHT if mate is None else mate
+    wt = toi_up if toi_only >= base else toi_down
+    inter = both - toi_only - mates_only + base
+    return max(base + wt * (toi_only - base) + mate * (mates_only - base) + math.sqrt(wt * mate) * inter, 1e-6)
 # Game weights for scoring rates: a mix of a 120-day and a 480-day half-life. Pure 120 days
 # overreacted to early-season form (hot players too high, cold too low), which bookmakers price
 # toward the long-term level. Tuned by backtest; 0 = pure 120 days.
@@ -320,6 +336,9 @@ class Model:
         slot_ev = {k: self.team_slot(team, k) * tev for v in ev_slots.values() for k in v}
         slot_pp = {k: self.team_slot(team, k) * tpp for k in pp_slots}
 
+        def usual_key(own, table):  # the slot his recent ice time looks like
+            return min(table, key=lambda k: abs(table[k] - own))
+
         def shifted(own, new_slot_toi, table):
             # Keep the player's own usage; shift it by the gap between his new slot and the
             # slot his recent usage looks like. Staying put -> no change.
@@ -335,7 +354,8 @@ class Model:
                 new = slot_ev.get((key, min(i, len(table))))
                 for p in ids:
                     units[p] = {"slot": f"{pref}{i}", "ev_toi": shifted(self.rates(p)["ev_toi"], new, table),
-                                "ev_line": rate, "pp": "-", "pp_key": "PPX", "pp_line": None}
+                                "ev_line": rate, "pp": "-", "pp_key": "PPX", "pp_line": None,
+                                "usual": f"{pref}{usual_key(self.rates(p)['ev_toi'], table)[1]}"}
         for key in ("pp1", "pp2"):
             ids = [self.find(n, team) for n in lineup.get(key, [])]
             if not ids:
@@ -352,10 +372,22 @@ class Model:
             base = self.project(p, opp, pp_toi=own_pp, g_adj=g_adj, post=post)
             new = self.project(p, opp, ev_toi=u["ev_toi"], pp_toi=u["pp_toi"],
                                ev_line=u["ev_line"], pp_line=u["pp_line"], g_adj=g_adj, post=post)
-            for k in ("lam", "lam_ev", "lam_pp", "ev_toi", "pp_toi"):
-                new[k] = base[k] + LINE_WEIGHT * (new[k] - base[k])
+            toi_only = self.project(p, opp, ev_toi=u["ev_toi"], pp_toi=u["pp_toi"], g_adj=g_adj, post=post)
+            mates_only = self.project(p, opp, pp_toi=own_pp, ev_line=u["ev_line"], pp_line=u["pp_line"],
+                                      g_adj=g_adj, post=post)
+            parts = {"base": base["lam"], "toi": toi_only["lam"], "mates": mates_only["lam"], "both": new["lam"]}
+            full_toi = new["ev_toi"] + new["pp_toi"]
+            new["ev_toi_full"], new["pp_toi_full"] = new["ev_toi"], new["pp_toi"]
+            wt = TOI_UP if full_toi >= base["ev_toi"] + base["pp_toi"] else TOI_DOWN
+            lam = blend(parts["base"], parts["toi"], parts["mates"], parts["both"])
+            s = lam / new["lam"] if new["lam"] > 0 else 1.0
+            new["lam_ev"], new["lam_pp"], new["lam"] = new["lam_ev"] * s, new["lam_pp"] * s, lam
+            for k in ("ev_toi", "pp_toi"):
+                new[k] = base[k] + wt * (new[k] - base[k])
+            new["parts"] = parts
             new["p1"], new["p2"] = poisson_ge(new["lam"], 1), poisson_ge(new["lam"], 2)
             out.append({"id": p, "name": self.info[p]["name"], "slot": u["slot"], "pp": u["pp"],
+                        "usual_slot": u.get("usual"), "usual_pp": usual_key(own_pp, slot_pp),
                         "gp": r["gp"], "base": base, "lines": new, "g_adj": g_adj, "tg_adj": lineup.get("tg_adj") or 1.0,
                         "ctx": ctx})
         return out

@@ -10,7 +10,7 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import api, books, edges, ingest, news, odds
+from . import api, books, edges, ingest, news, odds, toicheck
 from .model import Model, lineup_from_game
 from .report import SITE, notify, table
 
@@ -326,6 +326,11 @@ class Watcher:
             state_file.write_text(json.dumps({"updated": meta["updated"], "first": first, "lineup": lineup,
                                               "meta": meta, "p1": {str(r["id"]): r["lines"]["p1"] for r in rows}}),
                                   encoding="utf-8")
+            if tonight:  # for the after-game check: did the minutes follow the lines? (toicheck)
+                try:
+                    toicheck.record(self.day, team, opp, rows, meta["updated"])
+                except OSError:
+                    pass
 
         moved = {c[5:].split(":")[0] for c in changes}
         flagged = [r for r in rows if r["name"] in moved
@@ -365,6 +370,7 @@ class Watcher:
                     best = [r for r in team_rows if edges.is_pick(r, self.min_ev)]
                     n = len(new)
                     if n:
+                        self.closed.discard(game["id"])  # a pick after the T-15 read gets a closing read too
                         send_picks(new, game, self.min_ev, self.log)
                         lines.append(f"  -> {n} pick(s) with EV >= {self.min_ev:.0%} logged to {edges.PAPER.name}")
                         from . import publish

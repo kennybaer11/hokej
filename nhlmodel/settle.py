@@ -134,7 +134,9 @@ def _quote(offer_map, player, point):
 
 
 CLOSE_WINDOW = timedelta(minutes=60)
-MIN_AFTER_PICK = timedelta(minutes=15)
+MIN_AFTER_PICK = timedelta(minutes=15)  # for an early close (no read in the last hour)
+MIN_AFTER_PICK_LATE = timedelta(minutes=1)  # in the last hour any later read counts: a pick logged at T-20 has
+# only the T-15 closing read after it (PHI 20 Dec had no close at all under the 15-minute rule)
 MAX_EARLY_CLOSE = timedelta(hours=6)  # an older read says too little about the close
 
 
@@ -145,9 +147,11 @@ def closing(row, snaps):
     MIN_AFTER_PICK after the pick stands in - an earlier close, so its minutes are recorded.
     The snapshot the pick came from never counts: it would make CLV a meaningless 0%."""
     start, picked = _ts(row["commence"]), _local_ts(row["logged_at"])
-    cands = sorted((s for s in snaps if s[1] == row["book"]
-                    and max(picked + MIN_AFTER_PICK, start - MAX_EARLY_CLOSE) <= s[0] <= start),
-                   key=lambda s: s[0])
+    def counts(when):
+        if start - CLOSE_WINDOW <= when <= start:
+            return when >= picked + MIN_AFTER_PICK_LATE
+        return max(picked + MIN_AFTER_PICK, start - MAX_EARLY_CLOSE) <= when <= start
+    cands = sorted((s for s in snaps if s[1] == row["book"] and counts(s[0])), key=lambda s: s[0])
     for when, _, offer_map, name in reversed(cands):
         q = _quote(offer_map, row["player"], row["point"])
         if q and q.get(row["side"]):
@@ -264,14 +268,27 @@ def report(rows, log=print):
     for key, label in (("book", "book"), ("side", "side")):
         for v in sorted({r[key] for r in done}):
             block(f"{label} = {v}", [r for r in done if r[key] == v])
-    log("\nLast picks:")
+    from . import toicheck
+    try:
+        toi = toicheck.for_pick()
+    except Exception:  # the ice-time file is extra information; never break the results report
+        toi = {}
+    log("\nLast picks (ice time = his usual / what the lines said / what he played, EV + PP minutes):")
     log(f"  {'date':10} {'player':20} {'bet':10} {'book':8} {'price':>5} {'model':>6} {'EV':>6} "
-        f"{'close':>5} {'CLV':>6} {'result':>7} {'pts':>3}")
+        f"{'close':>5} {'CLV':>6} {'result':>7} {'pts':>3}  ice time")
     for r in rows[-15:]:
         clv = f"{float(r['clv']):+.1%}" if r["clv"] != "" else "-"
+        day = (_ts(r["commence"]) - timedelta(hours=5)).date().isoformat()
+        t = toi.get((day, str(r["player_id"])))
         log(f"  {r['commence'][:10]:10} {r['player'][:20]:20} {r['side'] + ' ' + r['point']:10} {r['book'][:8]:8} "
             f"{float(r['price']):5.2f} {float(r['model_p']):6.3f} {float(r['ev']):+6.1%} "
-            f"{r['close_price'] or '-':>5} {clv:>6} {r['status']:>7} {r['pts'] if r['pts'] != '' else '-':>3}")
+            f"{r['close_price'] or '-':>5} {clv:>6} {r['status']:>7} {r['pts'] if r['pts'] != '' else '-':>3}"
+            + (f"  {t[0]:.1f} / {t[1]:.1f} / {t[2]:.1f}" if t else ""))
+    log("")
+    try:
+        toicheck.report(log)
+    except Exception as e:
+        log(f"Ice time check failed: {e}")
     log("\nHow to read it: CLV says whether you got better prices than the market settled on - it becomes"
         "\nmeaningful after ~50-100 picks. ROI needs many hundreds of picks before it means much; the ± is a"
         "\n95% interval.")

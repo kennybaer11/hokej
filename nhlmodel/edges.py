@@ -27,6 +27,8 @@ MIN_EV = 0.05  # EV (at the market-anchored fair chance) for a pick. 3% until 20
 ONE_SIDED_MARGIN = 1.09  # one-sided 1+ price (Fortuna) -> no-vig chance: on 273 players (20 Dec 2026) Fortuna's
 # implied 1+ chance was 1.09x the two-way no-vig chance at Chance / Sazkabet / Betano (1.08-1.11 by price)
 RESULTS = DATA / "paper_results.csv"
+MAX_PER_TEAM = 2  # picks per team per game: one lineup report often flags 3-4 teammates (PHI 20 Dec), and they
+# win or lose together on the team's scoring - keep the best by EV (voided picks don't count)
 
 # Stake rating 0-10, the same rule as the other sports on betken.cz (posession model.stake_rating):
 # quarter Kelly mapped 0 -> 0.25 of bankroll onto 0 -> 10, capped by how many picks have been
@@ -121,7 +123,8 @@ def evaluate(model, proj_rows, offer_map, teams, anchors=None):
                 best = max(quotes, key=lambda d: d[side])
                 out.append({
                     "player": r["name"], "player_id": pid, "team": model.info[pid]["team"], "slot": r["slot"],
-                    "pp": r["pp"], "point": point, "side": side, "model_raw": p,
+                    "pp": r["pp"], "usual_slot": r.get("usual_slot"), "usual_pp": r.get("usual_pp"),
+                    "point": point, "side": side, "model_raw": p,
                     "model_p": f if f is not None else p, "anchor": anchor if f is not None else None,
                     "market_p": (mkt if side == "over" else 1 - mkt) if mkt is not None else None,
                     "book": best["book"], "price": best[side],
@@ -130,6 +133,10 @@ def evaluate(model, proj_rows, offer_map, teams, anchors=None):
                     # the player's own ice time (seconds) tonight vs his recent usage (line / PP unit moves only,
                     # not linemate quality): negative = he was moved down
                     "toi_diff": (r["lines"]["ev_toi"] + r["lines"]["pp_toi"])
+                    - (r["base"]["ev_toi"] + r["base"]["pp_toi"]),
+                    # the same before the model's weighting: what the slot itself implies
+                    "toi_full_diff": (r["lines"].get("ev_toi_full", r["lines"]["ev_toi"])
+                                      + r["lines"].get("pp_toi_full", r["lines"]["pp_toi"]))
                     - (r["base"]["ev_toi"] + r["base"]["pp_toi"]),
                     "lam": lam, "lam_base": r["base"]["lam"],
                     "two_way": [(d["book"], d["over"], d["under"]) for d in ls if d["over"] and d["under"]],
@@ -178,12 +185,27 @@ def format_rows(rows, min_ev=None, limit=None):
 MIN_ROLE = 0.02  # a pick must be backed by a role change in the same direction (the strategy's thesis)
 
 
-UNDERS_PAUSED = True  # 20 Dec 2026: unders went 8 of 20, -4.85u, CLV -0.1%, beat the close 18%; the model
+UNDERS_PAUSED = True  # except real demotions (see demoted) - 20 Dec 2026: unders went 8 of 20, -4.85u, CLV -0.1%, beat the close 18%; the model
 # expected 57% of them to win. Shown in the tables, never logged, until the overs' CLV says the method works.
 
-MIN_TOI_DROP = 30  # seconds (after LINE_WEIGHT): an under needs the player himself moved down (line or PP unit).
+MIN_TOI_DROP = 60  # seconds of the slot's implied ice time: an under needs the player himself moved down (line or PP unit).
 # Unders backed only by linemate changes went 2 of 8, -4.6u, CLV ~0 (15-19 Dec 2026: Makar x3,
 # Nylander x2) - the model fading stars on a teammate's shuffle, not line news.
+
+
+DEMOTION_TOI = 150  # seconds of his own ice time lost (the slot's implied change): L1->L3 and L2->L4 cost ~3-3.7 min, L1->L4 5-6
+
+
+def demoted(r):
+    """A real demotion of the player himself: two or more lines below the line his recent ice time
+    looks like (L1 -> L3, L1 -> L4, L2 -> L4, D1 -> D3), or off PP1 when that is his usual unit - and at least 2.5
+    minutes of his own ice time gone. Not a star whose linemate moved (the unders that lost)."""
+    slot, usual = r.get("slot") or "-", r.get("usual_slot") or "-"
+    lines_down = (int(slot[1:]) - int(usual[1:])) if slot[:1] == usual[:1] and slot[1:].isdigit() \
+        and usual[1:].isdigit() else 0
+    off_pp1 = r.get("usual_pp") == "PP1" and r.get("pp") != "PP1"
+    toi_lost = -r.get("toi_full_diff", 0.0)
+    return (lines_down >= 2 or off_pp1) and toi_lost >= DEMOTION_TOI
 
 
 def is_pick(r, min_ev=MIN_EV, min_role=MIN_ROLE):
@@ -197,7 +219,7 @@ def is_pick(r, min_ev=MIN_EV, min_role=MIN_ROLE):
     role = r["role_diff"] if r["side"] == "over" else -r["role_diff"]
     if r["ev"] < min_ev or role < min_role:
         return False
-    if r["side"] == "under" and (UNDERS_PAUSED or r.get("toi_diff", 0.0) > -MIN_TOI_DROP):
+    if r["side"] == "under" and (r.get("toi_full_diff", 0.0) > -MIN_TOI_DROP or (UNDERS_PAUSED and not demoted(r))):
         return False
     return True
 
@@ -213,16 +235,18 @@ def log_paper(*a, **k):
 def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
     """Append new picks (see is_pick) to data/paper_bets.csv (once per event/player/side/line).
     Returns the newly logged rows."""
-    seen = set()
+    seen, taken = set(), 0
     _migrate_paper()
     if PAPER.exists():
         with open(PAPER, encoding="utf-8", newline="") as f:
             from .settle import _voided, is_voided
             void = _voided()  # a withdrawn pick does not block the same line from being picked again
-            seen = {(x["event_id"], x["player_id"], x["side"], x["point"]) for x in csv.DictReader(f)
-                    if not is_voided(x, void)}
+            live = [x for x in csv.DictReader(f) if not is_voided(x, void)]
+            seen = {(x["event_id"], x["player_id"], x["side"], x["point"]) for x in live}
+            taken = sum(1 for x in live if x["event_id"] == event["id"] and x["team"] == team)
     new = [r for r in rows if is_pick(r, min_ev) and r["team"] == team
            and (event["id"], str(r["player_id"]), r["side"], str(r["point"])) not in seen]
+    new = sorted(new, key=lambda r: -r["ev"])[:max(MAX_PER_TEAM - taken, 0)]
     if not new:
         return []
     settled = n_settled()

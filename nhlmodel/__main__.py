@@ -109,6 +109,13 @@ def cmd_results(a):
         publish.safe_push()
 
 
+def cmd_toi(args):
+    from . import toicheck
+    if args.backfill:
+        toicheck.backfill()
+    toicheck.report()
+
+
 def cmd_publish(a):
     from . import publish
     publish.push()
@@ -193,6 +200,9 @@ def main(argv=None):
     p = sub.add_parser("results", help="settle paper picks and report ROI and closing line value")
     p.add_argument("--no-update", action="store_true", help="skip downloading finished games first")
     p.set_defaults(f=cmd_results)
+    p = sub.add_parser("toi", help="ice time: what the reported lines said vs what players played")
+    p.add_argument("--backfill", action="store_true", help="first rebuild rows from saved lines of past days")
+    p.set_defaults(f=cmd_toi)
     p = sub.add_parser("publish", help="copy paper picks to betken.cz's database (hockey.tip)")
     p.set_defaults(f=cmd_publish)
     p = sub.add_parser("telegram-test", help="send one test message to the Telegram chat")
