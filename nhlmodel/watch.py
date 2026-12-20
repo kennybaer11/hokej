@@ -52,7 +52,7 @@ def _local(s):
 
 
 class Watcher:
-    def __init__(self, day=None, threshold=0.05, update=True, min_ev=0.03, regions="us", fortuna=True, betano=True, log=print):
+    def __init__(self, day=None, threshold=0.05, update=True, min_ev=edges.MIN_EV, regions="us", fortuna=True, betano=True, log=print):
         self.day = day or nhl_today()
         self.threshold, self.min_ev, self.log = threshold, min_ev, log
         if update:
@@ -69,6 +69,8 @@ class Watcher:
         self.latest = {}  # team -> latest reported lineup (ids)
         self.closed = set()
         self._last_refresh = 0.0
+        self._refreshed = {}  # game id -> monotonic time of its last price re-read
+        self.anchored = set()  # game ids whose morning (pre-news) prices were read
         self._events = None
         try:
             self.odds = odds.OddsClient(regions=regions, log=log)
@@ -130,6 +132,19 @@ class Watcher:
         lu["b2b"] = self.back_to_back(team)
         lu["tg_adj"], lu["tg_note"] = self.market_factor(team, opp, game, lu)
         return lu
+
+    def for_tonight(self, team, updated, stale=False):
+        """A lineup report counts as tonight's news only if it is not the 'Last Game' page and was
+        posted after the team's previous game (US date). 20 Dec 2026: the day's first check compared
+        last night's reports (and one from 18 Dec) with the watcher's own copy of the last game and
+        logged 12 'line change' picks that were no news at all."""
+        if stale or not updated:
+            return False
+        prev = max((g["date"] for g in self.games if team in (g["home"], g["away"]) and g["date"] < self.day),
+                   default="")
+        if self.back_to_back(team):
+            prev = max(prev, (datetime.fromisoformat(self.day) - timedelta(days=1)).date().isoformat())
+        return (_utc(updated) - timedelta(hours=5)).date().isoformat() > prev
 
     def back_to_back(self, team):
         """True if `team` played on the previous NHL day (None if the schedule can't be read)."""
@@ -213,11 +228,50 @@ class Watcher:
                 notes.append(f"odds-api error: {e}")
         return merged, notes
 
+    def news_time(self, team):
+        """UTC time of the team's first lineup report today (not just last game's lines), or None."""
+        f = self.dir / f"{team}.json"
+        if not f.exists():
+            return None
+        js = json.loads(f.read_text(encoding="utf-8"))
+        if js.get("first") and self.for_tonight(team, js["first"]):
+            return js["first"]
+        if "first" in js:
+            return None
+        stale = (js.get("meta", {}).get("source_name") or "").lower().startswith("last game")
+        return js.get("updated") if self.for_tonight(team, js.get("updated"), stale) else None
+
+    def anchors(self, game):
+        """{player_id: market no-vig 1+ chance} from the latest read of each book before the team's
+        first lineup report today (data/model_market.csv). Teams with no report yet: the latest read
+        overall - nothing has moved them yet."""
+        import csv
+        from statistics import median
+        if not MODEL_MARKET.exists():
+            return {}
+        eid = _event(game)["id"]
+        cut = {t: self.news_time(t) for t in (game["home"], game["away"])}
+        latest = {}  # (pid, book) -> (logged_at, p)
+        with open(MODEL_MARKET, encoding="utf-8", newline="") as f:
+            for x in csv.DictReader(f):
+                if x["event_id"] != eid or float(x["point"]) != 0.5 or x["tag"] == "closing":
+                    continue
+                c = cut.get(x["team"])
+                if c and _utc(x["logged_at"]) >= _utc(c):
+                    continue
+                k = (x["player_id"], x["book"])
+                if k not in latest or x["logged_at"] > latest[k][0]:
+                    latest[k] = (x["logged_at"], float(x["market_p"]))
+        by = {}
+        for (pid, _), (_, pm) in latest.items():
+            by.setdefault(int(pid), []).append(pm)
+        return {pid: median(v) for pid, v in by.items()}
+
     def evaluate_game(self, game, offer_map):
         proj = []
         for t in (game["home"], game["away"]):
             proj += self.model.project_lineup(self.prepare(t))
-        return edges.evaluate(self.model, proj, offer_map, (game["home"], game["away"]))
+        return edges.evaluate(self.model, proj, offer_map, (game["home"], game["away"]), self.anchors(game))
 
     def game_edges(self, game, tag):
         """Fetch prices for a game and evaluate both teams. Returns (notes, rows)."""
@@ -265,12 +319,14 @@ class Watcher:
         rows = m.project_lineup(self.prepare(team, lineup))
         old_p = prev.get("p1", {}) if prev else {}
         self.latest[team] = lineup
-        if not manual:
-            state_file.write_text(json.dumps({"updated": meta["updated"], "lineup": lineup, "meta": meta,
-                                              "p1": {str(r["id"]): r["lines"]["p1"] for r in rows}}),
+        stale = (meta.get("source_name") or "").lower().startswith("last game")
+        tonight = self.for_tonight(team, meta["updated"], stale)
+        if not manual:  # 'first': the first report of tonight's lines - prices read before it are pre-news
+            first = (prev or {}).get("first") or (meta["updated"] if tonight else None)
+            state_file.write_text(json.dumps({"updated": meta["updated"], "first": first, "lineup": lineup,
+                                              "meta": meta, "p1": {str(r["id"]): r["lines"]["p1"] for r in rows}}),
                                   encoding="utf-8")
 
-        stale = (meta.get("source_name") or "").lower().startswith("last game")
         moved = {c[5:].split(":")[0] for c in changes}
         flagged = [r for r in rows if r["name"] in moved
                    or abs(r["lines"]["p1"] - r["base"]["p1"]) >= self.threshold]
@@ -293,7 +349,9 @@ class Watcher:
                 for b, r in zip(body[1:], sorted(flagged, key=lambda r: -r["lines"]["p1"]))]
 
         best = []
-        if changes and not manual and self.has_prices():
+        if changes and not tonight:
+            lines.append("  (not tonight's lines yet - no prices checked, no picks)")
+        if changes and tonight and not manual and self.has_prices():
             try:
                 notes, erows = self.game_edges(game, "change")
                 team_rows = [r for r in erows if r["team"] == team]
@@ -351,14 +409,17 @@ class Watcher:
                      + ("" if offers else " - will retry"))
 
     REFRESH_EVERY = 45 * 60  # seconds between price re-reads of games with open picks
+    LAST_HOUR_EVERY = 20 * 60  # ...and in the last hour before faceoff (about T-60, T-40, T-20, then the T-15 close)
 
     def open_pick_games(self):
         """Games on this slate, not started yet, with an open paper pick."""
         import csv
         if not edges.PAPER.exists():
             return []
+        from .settle import _voided, is_voided
+        void = _voided()
         with open(edges.PAPER, encoding="utf-8", newline="") as f:
-            ids = {r["event_id"] for r in csv.DictReader(f)}
+            ids = {r["event_id"] for r in csv.DictReader(f) if not is_voided(r, void)}
         now = datetime.now(timezone.utc)
         return [g for g in self.slate if _event(g)["id"] in ids and _utc(g["start"]) > now]
 
@@ -366,18 +427,62 @@ class Watcher:
         """Re-read Fortuna / Betano for games with open picks every REFRESH_EVERY. If the PC is shut
         down before faceoff, the last refresh is the best closing price there is (settle uses it
         and records how many minutes before faceoff it was taken)."""
-        if not self.has_prices() or time.monotonic() - self._last_refresh < self.REFRESH_EVERY:
+        if not self.has_prices():
             return
-        self._last_refresh = time.monotonic()
+        now, mono = datetime.now(timezone.utc), time.monotonic()
         for g in self.open_pick_games():
             if g["id"] in self.closed:
                 continue
+            since = mono - self._refreshed.get(g["id"], -1e9)
+            near = _utc(g["start"]) - now <= timedelta(minutes=60)
+            if since < (self.LAST_HOUR_EVERY if near else self.REFRESH_EVERY):
+                continue
+            self._refreshed[g["id"]] = mono
             try:
                 notes, _ = self.game_edges(g, "refresh")
                 self.log(f"[{datetime.now():%H:%M:%S}] refreshed prices {g['away']} @ {g['home']}: "
                          + "; ".join(n for n in notes if "players" in n or "error" in n or "market" in n))
             except Exception as e:
                 self.log(f"[{datetime.now():%H:%M:%S}] refresh {g['away']} @ {g['home']} failed: {e}")
+
+    def anchor_snapshots(self):
+        """Once a day per game, before either team reports its lines: read Fortuna / Betano so a
+        pre-news price exists to anchor the fair chance on (edges module doc). Skipped within the
+        last 90 minutes (the news is due) and for games already anchored."""
+        if not self.has_prices():
+            return
+        now = datetime.now(timezone.utc)
+        for g in self.slate:
+            if g["id"] in self.anchored or _utc(g["start"]) - now < timedelta(minutes=90):
+                continue
+            self.anchored.add(g["id"])
+            if self.news_time(g["home"]) and self.news_time(g["away"]):
+                continue
+            try:
+                notes, _ = self.game_edges(g, "anchor")
+                self.log(f"[{datetime.now():%H:%M:%S}] morning prices {g['away']} @ {g['home']}: "
+                         + "; ".join(n for n in notes if "players" in n or "error" in n or "market" in n))
+            except Exception as e:
+                self.log(f"[{datetime.now():%H:%M:%S}] morning prices {g['away']} @ {g['home']} failed: {e}")
+
+    HEARTBEAT_EVERY = 60 * 60
+
+    def heartbeat(self, teams, errors):
+        """One log line an hour while nothing else is logged, so a quiet log can be told from a
+        stuck watcher: what was checked, which teams have tonight's lines, what is still missing."""
+        mono = time.monotonic()
+        if mono - max(getattr(self, "_last_beat", 0.0), getattr(self, "_last_news", 0.0)) < self.HEARTBEAT_EVERY:
+            return
+        self._last_beat = mono
+        have = [t for t in teams if self.news_time(t)]
+        missing = [t for t in teams if t not in have]
+        nxt = min((g for g in self.slate if _utc(g["start"]) > datetime.now(timezone.utc)),
+                  key=lambda g: g["start"], default=None)
+        self.log(f"[{datetime.now():%H:%M:%S}] still watching: {len(teams)} teams checked"
+                 + (f" ({errors} errors)" if errors else "")
+                 + f"; tonight's lines in: {', '.join(have) or 'none'}"
+                 + f"; waiting for: {', '.join(missing) or 'none'}"
+                 + (f"; next faceoff {nxt['away']} @ {nxt['home']} {_local(nxt['start'])}" if nxt else ""))
 
     def run(self, interval=120, once=False, gap=1.5, tick=None):
         """tick: called once per round (the watcher settles finished picks with it)."""
@@ -393,17 +498,22 @@ class Watcher:
             if not teams:
                 self.log("All games have started - done for today.")
                 return
+            errors = 0
             for team in teams:
                 try:
                     out = self.check(team)
                 except Exception as e:  # network hiccup / page change: log and keep watching
                     out = f"[{datetime.now():%H:%M:%S}] {team}: error {e}"
+                    errors += 1
                 if out:
                     self.log(out + "\n")
+                    self._last_news = time.monotonic()
                 self.closing_snapshots()
                 time.sleep(gap)
             self.closing_snapshots()
             self.refresh_open_picks()
+            self.anchor_snapshots()
+            self.heartbeat(teams, errors)
             if tick:
                 tick()
             if once:
@@ -433,7 +543,8 @@ def log_model_market(rows, game, tag):
             out.append({"logged_at": now, "event_id": _event(game)["id"], "commence": game["start"], "tag": tag,
                         "team": r["team"], "player": r["player"], "player_id": r["player_id"], "slot": r["slot"],
                         "pp": r["pp"], "point": r["point"], "book": book, "over": o, "under": u,
-                        "market_p": round((1 / o) / (1 / o + 1 / u), 4), "model_p": round(r["model_p"], 4),
+                        "market_p": round((1 / o) / (1 / o + 1 / u), 4),
+                        "model_p": round(r.get("model_raw", r["model_p"]), 4),
                         "lam": round(r["lam"], 4), "lam_base": round(r["lam_base"], 4),
                         "role_diff": round(r["role_diff"], 4)})
     if not out:
@@ -450,7 +561,7 @@ import threading as _threading  # noqa: E402
 _mm_lock = _threading.Lock()  # the clipboard thread logs too
 
 
-def picks_text(rows, game, min_ev=0.03):
+def picks_text(rows, game, min_ev=edges.MIN_EV):
     """Short Telegram message: one block per new paper pick."""
     import html
     e = html.escape
@@ -470,7 +581,7 @@ def picks_text(rows, game, min_ev=0.03):
     return "\n\n".join(out)
 
 
-def send_picks(rows, game, min_ev=0.03, log=print):
+def send_picks(rows, game, min_ev=edges.MIN_EV, log=print):
     from .report import telegram
     try:
         telegram(picks_text(rows, game, min_ev), log)
@@ -478,7 +589,7 @@ def send_picks(rows, game, min_ev=0.03, log=print):
         log(f"Telegram pick message failed: {e!r}")
 
 
-def telegram_text(team, opp, game, changes, flagged, best, min_ev=0.03):
+def telegram_text(team, opp, game, changes, flagged, best, min_ev=edges.MIN_EV):
     """Phone message for a line change, or None when nothing in it is worth a look.
     For each player whose role moved, 'worth it from' is the lowest decimal price with EV >= min_ev
     on the side the move favours - compare it with Sazkabet / Betano on the phone."""
@@ -542,7 +653,7 @@ def detect_game(w, offer_map):
     return best if best_n >= 3 else None
 
 
-def paste(w, team, text, min_ev=0.03, log_picks=True, log=print):
+def paste(w, team, text, min_ev=edges.MIN_EV, log_picks=True, log=print):
     """Evaluate prices copied from a bookmaker page (Chance / Sazkabet / Betano / Fortuna).
     team=None: find the game from the player names."""
     book, offer_map = books.parse_any(text)
@@ -570,8 +681,14 @@ def paste(w, team, text, min_ev=0.03, log_picks=True, log=print):
     if log_picks:
         n = 0
         for t in (game["home"], game["away"]):
+            news = w.news_time(t)
+            if not news:  # morning reads only anchor the price; picks wait for tonight's lines (20 Dec 2026:
+                # morning picks went 3 of 11, -3.4u, and could not be judged - no close at those books)
+                if any(r["team"] == t for r in rows):
+                    out.append(f"   {t}: no picks - tonight's lines not reported yet (prices saved as the pre-news anchor)")
+                continue
             new = edges.log_paper([r for r in rows if r["team"] == t], _event(game), t, w.teams[t][0],
-                                  f"manual paste ({book})", "", min_ev)
+                                  f"manual paste ({book}) after lines {_local(news)}", news, min_ev)
             n += len(new)
             if new:
                 send_picks(new, game, min_ev, log)
@@ -582,7 +699,7 @@ def paste(w, team, text, min_ev=0.03, log_picks=True, log=print):
     return "\n".join(out)
 
 
-def clip_watch(min_ev=0.03, log_picks=True, poll=0.5, log=print, quiet=False):
+def clip_watch(min_ev=edges.MIN_EV, log_picks=True, poll=0.5, log=print, quiet=False):
     """Evaluate every bookmaker points market that gets copied to the clipboard, until Ctrl+C.
     Other clipboard content is ignored. The same text copied twice is evaluated once.
     quiet=True (inside the background watcher): one summary line per copy instead of the table;
@@ -660,7 +777,7 @@ SETTLE_AFTER_H = 3.5  # a game is usually final ~2.5 h after faceoff; shift data
 
 
 def _pick_key(r):
-    return f"{r['event_id']}|{r['player_id']}|{r['side']}|{r['point']}"
+    return r.get("key") or f"{r['event_id']}|{r['player_id']}|{r['side']}|{r['point']}"
 
 
 def _already_settled():
@@ -683,7 +800,7 @@ def settle_due(settled, log=print):
         if not settle.PAPER.exists():
             return
         with open(settle.PAPER, encoding="utf-8", newline="") as f:
-            rows = list(csv.DictReader(f))
+            rows = settle.pick_keys(list(csv.DictReader(f)))
         cut = datetime.now(timezone.utc) - timedelta(hours=SETTLE_AFTER_H)
         due = [r for r in rows if _pick_key(r) not in settled
                and datetime.fromisoformat(r["commence"].replace("Z", "+00:00")) < cut]
@@ -709,7 +826,7 @@ def settle_due(settled, log=print):
         log(f"[{datetime.now():%H:%M}] settle error: {e!r}")
 
 
-def forever(interval=120, min_ev=0.03, fortuna=True, betano=True, wake_hour_et=6, log=print, clipboard=True):
+def forever(interval=120, min_ev=edges.MIN_EV, fortuna=True, betano=True, wake_hour_et=6, log=print, clipboard=True):
     """Watch every NHL day, one after another, until stopped. After the last faceoff of a day it
     sleeps until wake_hour_et (US Eastern) of the next day - lines news usually appears around
     morning skates, ~11:00-13:00 ET (17:00-19:00 CET). Paper picks are settled as their games

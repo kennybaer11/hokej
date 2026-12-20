@@ -1,8 +1,14 @@
-"""Model vs bookmaker prices for player points props.
+"""Bookmaker prices for player points props, judged by the line change.
 
-For each player offered: P(points > line) from the model's Poisson mean, expected value at every
-book's price, the best price, and the market's own no-vig probability (median across books that
-quote both sides), for comparison.
+The fair chance of a bet is anchored on the market, not on the model: the bookmakers' own no-vig
+1+ chance for the player from *before* tonight's line news (the latest read before the team's
+first lineup report; the current price when there is none), turned into a Poisson mean and moved
+only by the model's lineup effect (mean with tonight's lines / mean with his recent role). So a
+pick is a price that has not caught up with a promotion - not a model that rates a player higher
+than the market does. Why: on 2,231 priced player-lines (15-19 Dec 2026) the market's own chance
+beat the model's (log loss .6005 vs .6041; .6310 vs .6435 where the role moved), and where the
+model disagreed by 5+ points the market was the closer one ('over' side: hit .399, market .440,
+model .512).
 """
 import csv
 import math
@@ -14,7 +20,12 @@ from .model import american
 
 PAPER = DATA / "paper_bets.csv"
 PAPER_FIELDS = ["logged_at", "event_id", "commence", "team", "opp", "player", "player_id", "market", "side",
-                "point", "book", "price", "model_p", "market_p", "ev", "reason", "lines_updated", "stake"]
+                "point", "book", "price", "model_p", "market_p", "ev", "reason", "lines_updated", "stake",
+                "model_raw", "anchor"]
+MIN_EV = 0.05  # EV (at the market-anchored fair chance) for a pick. 3% until 20 Dec 2026: the 3-5% picks
+# went 5 of 18, -8.3u; picks from 5% up 14 of 29, +5.6u.
+ONE_SIDED_MARGIN = 1.09  # one-sided 1+ price (Fortuna) -> no-vig chance: on 273 players (20 Dec 2026) Fortuna's
+# implied 1+ chance was 1.09x the two-way no-vig chance at Chance / Sazkabet / Betano (1.08-1.11 by price)
 RESULTS = DATA / "paper_results.csv"
 
 # Stake rating 0-10, the same rule as the other sports on betken.cz (posession model.stake_rating):
@@ -65,8 +76,24 @@ def p_over(lam, point):
     return 1 - sum(math.exp(-lam) * lam ** i / math.factorial(i) for i in range(k))
 
 
-def evaluate(model, proj_rows, offer_map, teams):
-    """proj_rows: output of Model.project_lineup (both teams). Returns one row per player/line/side."""
+def novig_1plus(quotes):
+    """The market's no-vig 1+ chance from a list of offer dicts: median of the two-way quotes, else
+    the best one-sided 'yes' price less a typical margin. (p, 'two-way'|'one-sided') or (None, None)."""
+    two = [(1 / d["over"]) / (1 / d["over"] + 1 / d["under"]) for d in quotes
+           if d["point"] == 0.5 and d.get("over") and d.get("under")]
+    if two:
+        return median(two), "two-way"
+    one = [d["over"] for d in quotes if d["point"] == 0.5 and d.get("over")]
+    if one:
+        return min(0.95, 1 / max(one) / ONE_SIDED_MARGIN), "one-sided"
+    return None, None
+
+
+def evaluate(model, proj_rows, offer_map, teams, anchors=None):
+    """proj_rows: output of Model.project_lineup (both teams). Returns one row per player/line/side.
+    anchors: {player_id: market no-vig 1+ chance before tonight's line news} (see module doc).
+    model_p is the market-anchored fair chance; model_raw the model's own."""
+    anchors = anchors or {}
     by_id = {r["id"]: r for r in proj_rows}
     out = []
     for name, lines in offer_map.items():
@@ -74,29 +101,31 @@ def evaluate(model, proj_rows, offer_map, teams):
         r = by_id.get(pid)
         if r is None:
             continue
-        lam = r["lines"]["lam"]
-        # 1+ market's no-vig gap: the reference for lines quoted one-sided only (2+, 3+), where the
-        # market's own chance is unknown and the 'line change explains the gap' check would be skipped
-        two05 = [(1 / d["over"]) / (1 / d["over"] + 1 / d["under"])
-                 for d in lines if d["point"] == 0.5 and d["over"] and d["under"]]
-        gap05 = p_over(lam, 0.5) - median(two05) if two05 else None
+        lam, lam_base = r["lines"]["lam"], r["base"]["lam"]
+        # the market's 1+ chance before the news (else now), as a Poisson mean, times the lineup effect
+        p1_now, kind = novig_1plus(lines)
+        p1 = anchors.get(pid)
+        anchor = "pre-news" if p1 is not None else (kind and kind + " now")
+        p1 = p1 if p1 is not None else p1_now
+        lam_fair = -math.log(1 - p1) * (lam / lam_base) if p1 is not None and lam_base > 0 else None
         for point in sorted({d["point"] for d in lines}):
             ls = [d for d in lines if d["point"] == point]
             po = p_over(lam, point)
+            pf = p_over(lam_fair, point) if lam_fair is not None else None
             two_way = [(1 / d["over"]) / (1 / d["over"] + 1 / d["under"]) for d in ls if d["over"] and d["under"]]
             mkt = median(two_way) if two_way else None
-            for side, p in (("over", po), ("under", 1 - po)):
+            for side, p, f in (("over", po, pf), ("under", 1 - po, None if pf is None else 1 - pf)):
                 quotes = [d for d in ls if d[side]]
                 if not quotes:
                     continue
                 best = max(quotes, key=lambda d: d[side])
                 out.append({
                     "player": r["name"], "player_id": pid, "team": model.info[pid]["team"], "slot": r["slot"],
-                    "pp": r["pp"], "point": point, "side": side, "model_p": p,
+                    "pp": r["pp"], "point": point, "side": side, "model_raw": p,
+                    "model_p": f if f is not None else p, "anchor": anchor if f is not None else None,
                     "market_p": (mkt if side == "over" else 1 - mkt) if mkt is not None else None,
-                    "book": best["book"], "price": best[side], "ev": p * best[side] - 1,
-                    "ref_gap": (gap05 if side == "over" else -gap05)
-                    if mkt is None and gap05 is not None and point != 0.5 else None,
+                    "book": best["book"], "price": best[side],
+                    "ev": (f if f is not None else p) * best[side] - 1,
                     "n_books": len(quotes), "role_diff": r["lines"]["p1"] - r["base"]["p1"],
                     # the player's own ice time (seconds) tonight vs his recent usage (line / PP unit moves only,
                     # not linemate quality): negative = he was moved down
@@ -132,45 +161,43 @@ def format_rows(rows, min_ev=None, limit=None):
     if min_ev is not None:
         rows = [r for r in rows if r["ev"] >= min_ev]
     rows = rows[:limit] if limit else rows
-    head = (f"{'player':22} {'tm':3} {'role':8} {'bet':10} {'model':>6} {'mkt':>6} {'best':>6} {'(US)':>5} "
+    head = (f"{'player':22} {'tm':3} {'role':8} {'bet':10} {'fair':>6} {'model':>6} {'mkt':>6} {'best':>6} {'(US)':>5} "
             f"{'book':12} {'EV':>6} {'role':>6}")
     lines = [head]
     for r in rows:
         mkt = f"{r['market_p']:.3f}" if r["market_p"] is not None else "  -  "
         lines.append(f"{r['player'][:22]:22} {r['team']:3} {r['slot'] + '/' + r['pp']:8} "
-                     f"{r['side'] + ' ' + str(r['point']):10} {r['model_p']:6.3f} {mkt:>6} {r['price']:6.2f} "
+                     f"{r['side'] + ' ' + str(r['point']):10} {r['model_p']:6.3f} {r.get('model_raw', r['model_p']):6.3f} "
+                     f"{mkt:>6} {r['price']:6.2f} "
                      f"{american(1 / r['price']) if r['price'] > 1 else '':>+5} {r['book'][:12]:12} "
-                     f"{r['ev']:+6.1%} {r['role_diff']:+6.3f}" + ("  PICK" if is_pick(r, 0.03) else ""))
+                     f"{r['ev']:+6.1%} {r['role_diff']:+6.3f}" + ("  PICK" if is_pick(r, MIN_EV) else "")
+                     + ("  (no market anchor)" if not r.get("anchor") else ""))
     return "\n".join(lines)
 
 
 MIN_ROLE = 0.02  # a pick must be backed by a role change in the same direction (the strategy's thesis)
 
 
-MIN_ROLE_SHARE = 0.5  # the line change must explain at least half of the gap to the market
+UNDERS_PAUSED = True  # 20 Dec 2026: unders went 8 of 20, -4.85u, CLV -0.1%, beat the close 18%; the model
+# expected 57% of them to win. Shown in the tables, never logged, until the overs' CLV says the method works.
 
 MIN_TOI_DROP = 30  # seconds (after LINE_WEIGHT): an under needs the player himself moved down (line or PP unit).
 # Unders backed only by linemate changes went 2 of 8, -4.6u, CLV ~0 (15-19 Dec 2026: Makar x3,
 # Nylander x2) - the model fading stars on a teammate's shuffle, not line news.
 
 
-def is_pick(r, min_ev, min_role=MIN_ROLE, min_share=MIN_ROLE_SHARE):
-    """+EV *and* the player's role moved the bet's way (promotion -> over, demotion -> under).
-    Big model-vs-market gaps without a role change are usually model blind spots (trades, injuries).
-    When the market's no-vig chance is known, the role change must also explain at least
-    `min_share` of the model's disagreement with it: a small demotion on top of a big gap means
-    the edge comes from the model's view of the player, not from the line news (e.g. Makar
-    'no point' 15-17 Dec 2026: gap 0.06, role 0.023 - the base model just rates him lower)."""
+def is_pick(r, min_ev=MIN_EV, min_role=MIN_ROLE):
+    """+EV at the market-anchored fair chance *and* the player's role moved the bet's way.
+    The fair chance is the market's own (before the news) moved by the lineup effect alone, so
+    the edge can only come from a price that has not caught up with the line change - the old
+    'line change must explain the gap' check is built in. A row with no market anchor is never a
+    pick (the model's own level is not trusted: see the module doc)."""
+    if not r.get("anchor"):
+        return False
     role = r["role_diff"] if r["side"] == "over" else -r["role_diff"]
     if r["ev"] < min_ev or role < min_role:
         return False
-    if r["side"] == "under" and r.get("toi_diff", 0.0) > -MIN_TOI_DROP:
-        return False
-    if r.get("market_p") is not None:
-        gap = r["model_p"] - r["market_p"]
-    else:  # one-sided line (2+, 3+): judge it by the same player's 1+ market (Hagens 2+ 19 Dec 2026)
-        gap = r.get("ref_gap")
-    if gap is not None and gap > 0 and role < min_share * gap:
+    if r["side"] == "under" and (UNDERS_PAUSED or r.get("toi_diff", 0.0) > -MIN_TOI_DROP):
         return False
     return True
 
@@ -190,7 +217,10 @@ def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
     _migrate_paper()
     if PAPER.exists():
         with open(PAPER, encoding="utf-8", newline="") as f:
-            seen = {(x["event_id"], x["player_id"], x["side"], x["point"]) for x in csv.DictReader(f)}
+            from .settle import _voided, is_voided
+            void = _voided()  # a withdrawn pick does not block the same line from being picked again
+            seen = {(x["event_id"], x["player_id"], x["side"], x["point"]) for x in csv.DictReader(f)
+                    if not is_voided(x, void)}
     new = [r for r in rows if is_pick(r, min_ev) and r["team"] == team
            and (event["id"], str(r["player_id"]), r["side"], str(r["point"])) not in seen]
     if not new:
@@ -208,7 +238,8 @@ def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
                         "commence": event["commence_time"], "team": team, "opp": opp, "player": r["player"],
                         "player_id": r["player_id"], "market": "player_points", "side": r["side"],
                         "point": r["point"], "book": r["book"], "price": r["price"],
-                        "model_p": round(r["model_p"], 4),
+                        "model_p": round(r["model_p"], 4), "model_raw": round(r.get("model_raw", r["model_p"]), 4),
+                        "anchor": r.get("anchor") or "",
                         "market_p": round(r["market_p"], 4) if r["market_p"] is not None else "",
                         "ev": round(r["ev"], 4), "reason": reason, "lines_updated": lines_updated or "",
                         "stake": r["stake"]})

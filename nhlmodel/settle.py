@@ -24,10 +24,30 @@ VOIDED = DATA / "paper_void.csv"  # picks withdrawn by hand (a rule bug let them
 
 
 def _voided():
+    """Withdrawn picks as (event_id, player_id, side, point, logged_at). logged_at names the one
+    logged row the void is for, so the same line can be picked again later from real news
+    (20 Dec 2026: a morning void blocked Burakovsky's pick from the 13:40 Senators lineup)."""
     if not VOIDED.exists():
         return set()
     with open(VOIDED, encoding="utf-8", newline="") as f:
-        return {(x["event_id"], str(x["player_id"]), x["side"], float(x["point"])) for x in csv.DictReader(f)}
+        return {(x["event_id"], str(x["player_id"]), x["side"], float(x["point"]), x.get("logged_at") or "")
+                for x in csv.DictReader(f)}
+
+
+def is_voided(r, voided=None):
+    voided = _voided() if voided is None else voided
+    k = (r["event_id"], str(r["player_id"]), r["side"], float(r["point"]))
+    return k + (r["logged_at"],) in voided or k + ("",) in voided
+
+
+def pick_keys(rows):
+    """One id per logged pick: event|player|side|line, plus '|logged_at' for a line logged again."""
+    seen = set()
+    for r in rows:
+        k = f"{r['event_id']}|{r['player_id']}|{r['side']}|{r['point']}"
+        r["key"] = k if k not in seen else f"{k}|{r['logged_at']}"
+        seen.add(k)
+    return rows
 ODDS_DIR = DATA / "odds"
 
 
@@ -135,20 +155,39 @@ def closing(row, snaps):
     return None, None, None
 
 
+def market_close(row, snaps):
+    """The market's no-vig chance for the pick's side in the last CLOSE_WINDOW before faceoff, from
+    any book quoting both sides (latest read per book, median). Measures Chance / Sazkabet picks,
+    whose own book is only read on request, against the closing market. None if no such read."""
+    from statistics import median
+    start = _ts(row["commence"])
+    last = {}
+    for when, book, offer_map, _ in snaps:
+        if not (start - CLOSE_WINDOW <= when <= start):
+            continue
+        q = _quote(offer_map, row["player"], row["point"])
+        if q and q.get("over") and q.get("under") and (book not in last or when > last[book][0]):
+            last[book] = (when, (1 / q["over"]) / (1 / q["over"] + 1 / q["under"]))
+    if not last:
+        return None
+    po = median(p for _, p in last.values())
+    return po if row["side"] == "over" else 1 - po
+
+
 # ---------------- settle + report ----------------
 FIELDS_OUT = ["status", "pts", "profit", "close_price", "clv", "close_p_novig", "ev_at_close", "close_file",
-              "close_min_before"]
+              "close_min_before", "mkt_close_p", "ev_at_mkt_close"]
 
 
 def settle():
     if not PAPER.exists():
         return []
     with open(PAPER, encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
+        rows = pick_keys(list(csv.DictReader(f)))
     idx, snap_cache, out, voided = _games_index(), {}, [], _voided()
     for r in rows:
         status, pts = result(r, idx)
-        if (r["event_id"], str(r["player_id"]), r["side"], float(r["point"])) in voided:
+        if is_voided(r, voided):
             status = "void"
         price = float(r["price"])
         r["status"], r["pts"] = status, "" if pts is None else pts
@@ -166,6 +205,9 @@ def settle():
                 po = (1 / q["over"]) / (1 / q["over"] + 1 / q["under"])
                 pc = po if r["side"] == "over" else 1 - po
                 r["close_p_novig"], r["ev_at_close"] = pc, price * pc - 1
+        mc = market_close(r, snap_cache[key])
+        r["mkt_close_p"] = "" if mc is None else round(mc, 4)
+        r["ev_at_mkt_close"] = "" if mc is None else round(price * mc - 1, 4)
         out.append(r)
     with open(RESULTS, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, list(rows[0].keys()) if rows else FIELDS_OUT)
@@ -211,6 +253,12 @@ def report(rows, log=print):
                 + (f";  EV at no-vig close {_mean(evc):+.1%} (n={len(evc)})" if evc else ""))
         else:
             log("  CLV: no closing prices found (run the watcher through faceoff, or paste again before it)")
+        real = [float(r["clv"]) for r in rs if r["clv"] != "" and r.get("close_min_before") not in ("", None)
+                and float(r["close_min_before"]) <= CLOSE_WINDOW.total_seconds() / 60]
+        mk = [float(r["ev_at_mkt_close"]) for r in rs if r.get("ev_at_mkt_close") not in ("", None)]
+        log(f"  true close (same book, last hour): {len(real)} of {len(rs)}"
+            + (f", CLV {_mean(real):+.1%}" if real else "")
+            + (f";  EV at the closing market (any book, last hour) {_mean(mk):+.1%} (n={len(mk)})" if mk else ""))
 
     block("ALL SETTLED", done)
     for key, label in (("book", "book"), ("side", "side")):

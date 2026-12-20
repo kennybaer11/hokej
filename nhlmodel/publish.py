@@ -57,7 +57,7 @@ def _row(r):
     created = settle._local_ts(r["logged_at"])
     status = r["status"] if r["status"] in ("void",) else ("settled" if r["status"] in ("win", "loss") else "open")
     return {
-        "key": f"{r['event_id']}|{r['player_id']}|{r['side']}|{r['point']}",
+        "key": r.get("key") or f"{r['event_id']}|{r['player_id']}|{r['side']}|{r['point']}",
         "event_id": r["event_id"], "created": created, "kickoff": settle._ts(r["commence"]),
         "team": r["team"], "opp": r["opp"], "player": r["player"],
         "player_id": int(r["player_id"]) if r["player_id"] else None,

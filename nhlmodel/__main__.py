@@ -7,7 +7,7 @@ from pathlib import Path
 from . import backtest, ingest
 from .model import Model, lineup_from_game
 from .report import table
-from . import books, settle
+from . import books, edges, settle
 from .watch import Watcher, clip_watch, paste, scan
 
 
@@ -162,7 +162,7 @@ def main(argv=None):
     p.add_argument("--day", help="YYYY-MM-DD NHL date (default: today in US Eastern time)")
     p.add_argument("--once", action="store_true", help="one polling round, then exit")
     p.add_argument("--no-update", action="store_true", help="skip downloading new games first")
-    p.add_argument("--min-ev", type=float, default=0.03, help="log/alert picks with at least this EV")
+    p.add_argument("--min-ev", type=float, default=edges.MIN_EV, help="log/alert picks with at least this EV")
     p.add_argument("--regions", default="us", help="Odds API regions, e.g. us or us,eu (cost x regions)")
     p.add_argument("--no-fortuna", action="store_true", help="don't read Fortuna prices")
     p.add_argument("--no-betano", action="store_true", help="don't read Betano prices")
@@ -183,7 +183,7 @@ def main(argv=None):
     p.add_argument("team", nargs="?", help="either team of the game, e.g. EDM (default: found from the players)")
     p.add_argument("--watch", action="store_true", help="keep running and evaluate every market you copy")
     p.add_argument("--file", help="read the copied text from a file instead of the clipboard")
-    p.add_argument("--min-ev", type=float, default=0.03)
+    p.add_argument("--min-ev", type=float, default=edges.MIN_EV)
     p.add_argument("--no-log", action="store_true", help="don't log picks to paper_bets.csv")
     p.set_defaults(f=cmd_paste)
     p = sub.add_parser("compare", help="model vs market on every priced player (finished games)")
