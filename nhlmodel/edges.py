@@ -128,6 +128,7 @@ def evaluate(model, proj_rows, offer_map, teams, anchors=None):
                     "model_p": f if f is not None else p, "anchor": anchor if f is not None else None,
                     "market_p": (mkt if side == "over" else 1 - mkt) if mkt is not None else None,
                     "book": best["book"], "price": best[side],
+                    "quotes": [(d["book"], d[side]) for d in quotes],
                     "ev": (f if f is not None else p) * best[side] - 1,
                     "n_books": len(quotes), "role_diff": r["lines"]["p1"] - r["base"]["p1"],
                     # the player's own ice time (seconds) tonight vs his recent usage (line / PP unit moves only,
@@ -224,6 +225,34 @@ def is_pick(r, min_ev=MIN_EV, min_role=MIN_ROLE):
     return True
 
 
+BIG_EV = 0.12  # above this edge a pick also needs a second bookmaker to agree (CONFIRM_EV at its price).
+# 22 Dec 2026: overs with EV 12%+ went 2 of 10, -3.5u (expected 3.6 wins); 5-8% went 11 of 22, +6.3u. A gap that big
+# is usually the model missing something (scratch, wrong report, injury) or one stale price, not a real edge.
+CONFIRM_EV = 0.05
+
+
+def confirmed(r, others):
+    """True when r needs no confirmation (EV below BIG_EV) or another bookmaker also shows >= CONFIRM_EV at the
+    same fair chance. others: {book: offer_map} of saved prices (books.latest_offers); the row's own quotes count
+    too (the books read together with it). Returns (ok, note)."""
+    if r["ev"] < BIG_EV:
+        return True, ""
+    from .books import name_key
+    prices = [(b, p) for b, p in r.get("quotes", []) if b != r["book"]]
+    key = name_key(r["player"])
+    for book, offers in others.items():
+        if book == r["book"]:
+            continue
+        for name, lines in offers.items():
+            if name_key(name) == key:
+                prices += [(book, d[r["side"]]) for d in lines if d["point"] == r["point"] and d.get(r["side"])]
+    if not prices:
+        return False, "no second bookmaker priced it"
+    book, price = max(prices, key=lambda x: x[1])
+    ev = r["model_p"] * price - 1
+    return ev >= CONFIRM_EV, f"second-best {book} {price:.2f} = EV {ev:+.1%}"
+
+
 _paper_lock = __import__("threading").Lock()
 
 
@@ -232,9 +261,9 @@ def log_paper(*a, **k):
         return _log_paper(*a, **k)
 
 
-def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
-    """Append new picks (see is_pick) to data/paper_bets.csv (once per event/player/side/line).
-    Returns the newly logged rows."""
+def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev, log=None):
+    """Append new picks (see is_pick, and confirmed for edges over BIG_EV) to data/paper_bets.csv (once per
+    event/player/side/line). Returns the newly logged rows."""
     seen, taken = set(), 0
     _migrate_paper()
     if PAPER.exists():
@@ -246,6 +275,17 @@ def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev):
             taken = sum(1 for x in live if x["event_id"] == event["id"] and x["team"] == team)
     new = [r for r in rows if is_pick(r, min_ev) and r["team"] == team
            and (event["id"], str(r["player_id"]), r["side"], str(r["point"])) not in seen]
+    if any(r["ev"] >= BIG_EV for r in new):
+        from .books import latest_offers
+        others, kept = latest_offers(team, opp), []
+        for r in new:
+            ok, note = confirmed(r, others)
+            if ok:
+                kept.append(r)
+            elif log:
+                log(f"   not logged: {r['player']} {r['side']} {r['point']} @ {r['price']:.2f} {r['book']} "
+                    f"EV {r['ev']:+.1%} is over {BIG_EV:.0%} and no other bookmaker agrees ({note})")
+        new = kept
     new = sorted(new, key=lambda r: -r["ev"])[:max(MAX_PER_TEAM - taken, 0)]
     if not new:
         return []

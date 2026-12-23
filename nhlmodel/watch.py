@@ -366,7 +366,8 @@ class Watcher:
                 else:
                     lines += ["  " + x for x in edges.format_rows(team_rows, limit=8).splitlines()]
                     new = edges.log_paper(team_rows, _event(game), team, opp,
-                                          "lines changed: " + " | ".join(changes)[:300], meta["updated"], self.min_ev)
+                                          "lines changed: " + " | ".join(changes)[:300], meta["updated"], self.min_ev,
+                                          log=lines.append)
                     best = [r for r in team_rows if edges.is_pick(r, self.min_ev)]
                     n = len(new)
                     if n:
@@ -694,7 +695,7 @@ def paste(w, team, text, min_ev=edges.MIN_EV, log_picks=True, log=print):
                     out.append(f"   {t}: no picks - tonight's lines not reported yet (prices saved as the pre-news anchor)")
                 continue
             new = edges.log_paper([r for r in rows if r["team"] == t], _event(game), t, w.teams[t][0],
-                                  f"manual paste ({book}) after lines {_local(news)}", news, min_ev)
+                                  f"manual paste ({book}) after lines {_local(news)}", news, min_ev, log=out.append)
             n += len(new)
             if new:
                 send_picks(new, game, min_ev, log)

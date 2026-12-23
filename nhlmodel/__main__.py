@@ -57,7 +57,7 @@ def cmd_news(a):
 
 EDGE_LEGEND = ("\nbet: over 0.5 = 1+ point, under 0.5 = no point, over 1.5 = 2+ points."
                "\nmodel = model P(bet wins); mkt = book's no-vig P (only where both sides are quoted);"
-               "\nbest = best decimal price and its book; EV = model x price - 1; PICK = EV >= 5% at the pre-news market price and backed by a role change (morning pastes only set that price, they never log picks);"
+               "\nbest = best decimal price and its book; EV = model x price - 1; PICK = EV >= 5% at the pre-news market price and backed by a role change (morning pastes only set that price, they never log picks; over 12% a second bookmaker must show >= 5% too);"
                "\nrole = P(1+) change from today's lines vs the player's recent role.")
 
 

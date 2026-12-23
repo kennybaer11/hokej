@@ -249,6 +249,30 @@ def save_snapshot(book, home, away, offers, tag, raw=None, team_goals=None):
         json.dumps(js, ensure_ascii=False), encoding="utf-8")
 
 
+def latest_offers(team, opp, max_age_h=12):
+    """{book: offer_map} - the newest saved snapshot per book for this game (either home/away order, any
+    tag: watcher reads, refreshes and on-request Chance / Sazkabet reads), from the last max_age_h hours."""
+    now = datetime.now(timezone.utc)
+    best = {}
+    for pat in (f"*/{opp}@{team}_*.json", f"*/{team}@{opp}_*.json"):
+        for f in ODDS_DIR.glob(pat):
+            try:
+                js = json.loads(f.read_text(encoding="utf-8"))
+                fetched = datetime.fromisoformat(js["fetched"])
+            except (OSError, ValueError, KeyError):
+                continue
+            if (now - fetched).total_seconds() / 3600 > max_age_h or not js.get("offers"):
+                continue
+            if js["book"] not in best or fetched > best[js["book"]][0]:
+                best[js["book"]] = (fetched, js["offers"])
+    return {b: v[1] for b, v in best.items()}
+
+
+def name_key(name):
+    """Order- and accent-free player key: 'Nemec Šimon' == 'Simon Nemec', 'Aho Sebastian (1997)' == 'Sebastian Aho'."""
+    return frozenset(re.findall(r"[a-z]+", _norm(re.sub(r"\(.*?\)", "", name))))
+
+
 def latest_team_goals(home, away, max_age_h=18):
     """Most recent market team-goals estimate saved for this game (any book), or None."""
     now = datetime.now(timezone.utc)
