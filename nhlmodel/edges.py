@@ -287,6 +287,12 @@ def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev, log=None):
                     f"EV {r['ev']:+.1%} is over {BIG_EV:.0%} and no other bookmaker agrees ({note})")
         new = kept
     new = sorted(new, key=lambda r: -r["ev"])[:max(MAX_PER_TEAM - taken, 0)]
+    from . import sync  # the laptop and the server never log the same tip twice
+    tip = lambda r: f"{event['id']}|{r['player_id']}|{r['side']}|{r['point']}"  # noqa: E731
+    mine = sync.claim([tip(r) for r in new])
+    if log and len(mine) < len(new):
+        log("   already logged by the other machine: " + ", ".join(r["player"] for r in new if tip(r) not in mine))
+    new = [r for r in new if tip(r) in mine]
     if not new:
         return []
     settled = n_settled()

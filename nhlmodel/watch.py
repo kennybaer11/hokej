@@ -10,7 +10,7 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import api, books, edges, ingest, news, odds, toicheck
+from . import api, books, edges, ingest, news, odds, sync, toicheck
 from .model import Model, lineup_from_game
 from .report import SITE, notify, table
 
@@ -82,6 +82,9 @@ class Watcher:
 
     @property
     def fortuna(self):
+        if self._fortuna is not None and self._fortuna.dead:
+            self._fortuna.close(timeout=20)
+            self._fortuna = None
         if self.use_fortuna and self._fortuna is None:
             try:
                 self._fortuna = books.Fortuna(log=self.log)
@@ -89,6 +92,9 @@ class Watcher:
                 self.log(f"Fortuna reader unavailable: {e}")
                 self.use_fortuna = False
         return self._fortuna
+
+    def fortuna_blocked(self):
+        return bool(self._fortuna is not None and self._fortuna.blocked)
 
     def has_prices(self):
         return self.odds is not None or self.use_fortuna or self.betano is not None
@@ -201,7 +207,10 @@ class Watcher:
     def game_offers(self, game, tag):
         """Player-points prices for a game from every available source, merged."""
         merged, notes = {}, []
-        if self.fortuna is not None:
+        sync.progress()
+        if self.fortuna_blocked():
+            notes.append("fortuna: off - " + self._fortuna.blocked)
+        elif self.fortuna is not None:
             try:
                 m = self.fortuna.prices(game["home"], game["away"], tag=tag)
                 notes.append(f"fortuna {len(m)} players" if m else "fortuna: no points market yet")
@@ -300,6 +309,7 @@ class Watcher:
         manual=True: one-off look vs the last game; does not touch watcher state, alerts or odds."""
         opp, game = self.teams[team]
         comb = news.fetch(team)
+        sync.progress()
         state_file = self.dir / f"{team}.json"
         prev = None
         if not manual and state_file.exists():
@@ -491,8 +501,9 @@ class Watcher:
                  + f"; waiting for: {', '.join(missing) or 'none'}"
                  + (f"; next faceoff {nxt['away']} @ {nxt['home']} {_local(nxt['start'])}" if nxt else ""))
 
-    def run(self, interval=120, once=False, gap=1.5, tick=None):
-        """tick: called once per round (the watcher settles finished picks with it)."""
+    def run(self, interval=120, once=False, gap=1.5, tick=None, stop=None):
+        """tick: called once per round (the watcher settles finished picks with it).
+        stop: asked before every team check and while waiting; True ends the run (backup.py)."""
         self.log(f"Watching {self.day}: {len(self.slate)} games. Model fit through {self.model.ref}. "
                  f"Alerts -> {ALERTS}")
         self.log(f"Prices: Fortuna {'on' if self.use_fortuna else 'off'}; Betano {'on' if self.betano else 'off'}; Odds API "
@@ -506,7 +517,10 @@ class Watcher:
                 self.log("All games have started - done for today.")
                 return
             errors = 0
+            sync.round_start(self)
             for team in teams:
+                if stop and (stop() or self.fortuna_blocked()):
+                    return
                 try:
                     out = self.check(team)
                 except Exception as e:  # network hiccup / page change: log and keep watching
@@ -523,6 +537,7 @@ class Watcher:
             self.heartbeat(teams, errors)
             if tick:
                 tick()
+            sync.share()
             if once:
                 return
             time.sleep(interval)
@@ -852,10 +867,13 @@ def forever(interval=120, min_ev=edges.MIN_EV, fortuna=True, betano=True, wake_h
         threading.Thread(target=clip_watch, kwargs={"min_ev": min_ev, "log": log, "quiet": True},
                          daemon=True, name="clipboard").start()
         log("Clipboard: copied Sazkabet / Chance / Betano / Fortuna markets are checked too")
+    if sync.enable(log):
+        sync.start_beating()  # tells the server's backup that this PC is watching
     while True:
         day = nhl_today()
         try:
             log(f"\n===== {datetime.now():%Y-%m-%d %H:%M} new day {day} =====")
+            sync.catch_up()
             settle_due(settled, log)
             w = Watcher(day=day, min_ev=min_ev, fortuna=fortuna, betano=betano, log=log)
             try:
@@ -886,7 +904,10 @@ def forever(interval=120, min_ev=edges.MIN_EV, fortuna=True, betano=True, wake_h
         while secs > 0:  # short naps so a sleep/hibernate of the PC doesn't push the wake-up late
             if time.monotonic() - last > 1800:
                 last = time.monotonic()
+                sync.round_start(w)
                 settle_due(settled, log)
+                sync.share()
+            sync.progress()
             time.sleep(min(secs, 300))
             secs = (nxt - (datetime.now(timezone.utc) - timedelta(hours=5))).total_seconds()
 

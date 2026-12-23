@@ -100,6 +100,21 @@ To stop it:
 Get-CimInstance Win32_Process -Filter "name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*nhlmodel*' } | ForEach-Object { Stop-Process -Id $_.ProcessId }
 ```
 
+### Backup on the server
+
+When the laptop sleeps or is off, betken.cz's server takes over (`nhlmodel/backup.py`, started by cron every
+five minutes through `posession/deploy/run_hokej.sh`). The laptop's watcher records every 4 minutes that it
+works; after 15 minutes of silence the server watches the line news and Fortuna itself, and hands back when the
+laptop returns. Both share lines, prices and tips through the database (`nhlmodel/sync.py`), and a tip is logged
+only by the machine that claimed it first, so nothing is tipped twice.
+
+- Betano refuses the server and SazkaBet / Chance are read on request, so the server has Fortuna only. A tip over
+  12% needs a second bookmaker: a price the laptop saved in the last 12 hours, or it is not logged.
+- If Fortuna refuses the server, its reader stays off for the day. It never tries to get past a block.
+- First set-up: `py -m nhlmodel share-base` sends the processed games (3 MB) to the database once.
+- The server's last log lines are in the database: `hockey.sync`, path `log/backup`.
+- The server clones this repo without a key, so it must stay public (or get a deploy key).
+
 ## Telegram and betken.cz
 
 Telegram messages use the same bot and chat as the football, tennis and CS2 tips, with 🏒 in front.

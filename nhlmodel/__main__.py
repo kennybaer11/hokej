@@ -93,8 +93,12 @@ def cmd_paste(a):
             print("stopped")
         return
     text = Path(a.file).read_text(encoding="utf-8") if a.file else books.clipboard_text()
+    from . import sync
+    if sync.enable():
+        sync.catch_up()
     w = Watcher(update=False, fortuna=False, betano=False)
     print(paste(w, a.team.upper() if a.team else None, text, min_ev=a.min_ev, log_picks=not a.no_log))
+    sync.share()
     print(EDGE_LEGEND)
 
 
@@ -114,6 +118,16 @@ def cmd_toi(args):
     if args.backfill:
         toicheck.backfill()
     toicheck.report()
+
+
+def cmd_backup(a):
+    from . import backup
+    backup.main(log=lambda m="": print(m, flush=True))
+
+
+def cmd_share_base(a):
+    from . import sync
+    sync.send_base()
 
 
 def cmd_publish(a):
@@ -177,6 +191,10 @@ def main(argv=None):
     p.add_argument("--forever", action="store_true",
                    help="keep watching day after day (log in data/watch.log); used by the Windows auto-start")
     p.set_defaults(f=cmd_watch)
+    p = sub.add_parser("backup", help="on the server (cron): watch while the laptop is silent")
+    p.set_defaults(f=cmd_backup)
+    p = sub.add_parser("share-base", help="send the processed games to the server's backup (first set-up)")
+    p.set_defaults(f=cmd_share_base)
     p = sub.add_parser("edges", help="price-check today's games: model vs bookmaker player-points prices")
     p.add_argument("--team", nargs="*", help="only games of these teams")
     p.add_argument("--min-ev", type=float, default=0.0)

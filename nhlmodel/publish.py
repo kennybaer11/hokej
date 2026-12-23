@@ -5,9 +5,9 @@ so it is safe to run again and again. The 'placed' flag is never touched here.
 Runs after the watcher logs a pick, after `paste`, after the daily settlement and with
 `py -m nhlmodel publish`.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from . import books, config, settle
+from . import books, config, settle, sync
 
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS hockey;
@@ -100,6 +100,9 @@ def push(rows=None, log=print):
         log("publish: psycopg not installed (py -m pip install \"psycopg[binary]\") - skipped")
         return None
     rows = settle.settle() if rows is None else rows
+    if sync.ROLE == "backup":  # it has only the last days' prices: older tips would lose their closing price
+        cut = datetime.now(timezone.utc) - timedelta(days=sync.KEEP_DAYS)
+        rows = [r for r in rows if settle._ts(r["commence"]) > cut]
     data = [_row(r) for r in rows]
     upd = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLS[1:] if c not in ("created", "url"))
     upd += ", url = COALESCE(EXCLUDED.url, hockey.tip.url)"

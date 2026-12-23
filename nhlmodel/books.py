@@ -425,8 +425,24 @@ class Betano:
 
 
 def _kill_playwright_driver():
-    """Kill this process's Playwright driver (node.exe child) and its browsers."""
+    """Kill this process's Playwright driver (node child) and its browsers."""
     import os
+    if os.name != "nt":
+        import signal
+        try:
+            ps = subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=30).stdout
+            procs = [(int(a), int(b), c) for a, b, c in (x.split(None, 2) for x in ps.splitlines())]
+            tree = [p for p, pp, c in procs if pp == os.getpid() and "node" in c.lower()]
+            for t in tree:  # grows while it is read: children of children too
+                tree += [p for p, pp, _ in procs if pp == t]
+            for t in reversed(tree):
+                try:
+                    os.kill(t, signal.SIGKILL)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        return
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         out = subprocess.run(
@@ -444,8 +460,11 @@ class Fortuna:
     LIST = "https://www.ifortuna.cz/sazeni/hokej/usa-3/nhl"
     HEADS = ("Hráč získá kanadský bod včetně prodloužení", "Hráč získá 2 a více kanadských bodů včetně prodloužení")
     CRAWL_DELAY = 20.0
+    MAX_READ = 300  # seconds for one game (usually about 60); a page stuck longer than that is killed
 
     def __init__(self, log=print):
+        self.blocked = None  # why Fortuna refused this machine; the reader then stays off for the day
+        self.dead = False  # the browser was killed: the watcher starts a new one
         from playwright.sync_api import sync_playwright  # imported lazily: optional dependency
         self.log = log
         self._pw = sync_playwright().start()
@@ -475,6 +494,10 @@ class Fortuna:
             time.sleep(wait)
         resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
         self._last = time.monotonic()
+        if resp is not None and resp.status in (403, 429, 451) or "geoblock" in page.title().lower():
+            self.blocked = f"Fortuna refused this machine (HTTP {resp.status if resp else '?'}) - reader off for today"
+            self.log(self.blocked)
+            raise Blocked(self.blocked)
         if resp is not None and resp.status >= 400:
             raise RuntimeError(f"Fortuna returned HTTP {resp.status} for {url}")
         page.wait_for_timeout(4000)
@@ -509,6 +532,27 @@ class Fortuna:
         return self._links.get(key)
 
     def prices(self, home, away, tag="scan"):
+        """_prices with a time limit: a page that never answers must not hold up the night."""
+        import threading
+        if self.blocked:
+            raise Blocked(self.blocked)
+
+        def kill():
+            self.dead = True
+            _kill_playwright_driver()
+        dog = threading.Timer(self.MAX_READ, kill)
+        dog.daemon = True
+        dog.start()
+        try:
+            return self._prices(home, away, tag)
+        except Exception:
+            if self.dead:
+                raise RuntimeError(f"page stuck for {self.MAX_READ} s - browser restarted") from None
+            raise
+        finally:
+            dog.cancel()
+
+    def _prices(self, home, away, tag):
         """{player: [...]} for one game, or {} if Fortuna has no points market yet."""
         page = self._ctx.new_page()
         try:
