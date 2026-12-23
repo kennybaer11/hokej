@@ -20,6 +20,7 @@ import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
+from . import elhtext
 from .api import DATA
 from .elhprobe import COMMENTARY, ROSTER, SCOREBOARD, get
 
@@ -68,8 +69,16 @@ def game_rows(g, fetch):
     """One row per skater: team, name, pos, line (1-4), points, goals."""
     ros = _cached(f"r_{g['oid']}.json", ROSTER.format(season=SEASON, oid=g["oid"]), fetch)
     com = _cached(f"c_{g['hid']}.json", COMMENTARY.format(season=SEASON, hid=g["hid"]), fetch)
-    if not ros or not ros.get("rosters") or com is None:
+    if com is None:
         return []
+    if ros and ros.get("rosters"):
+        elhtext.remember(g["home"], ros["rosters"].get("home"))
+        elhtext.remember(g["away"], ros["rosters"].get("guest"))
+    else:  # no lineup file for this game: the lineup text in the commentary
+        x, _ = elhtext.rosters(com, g["home"], g["away"])
+        if not x:
+            return []
+        ros = {"rosters": x}
     pts, gls = defaultdict(int), defaultdict(int)
     items = next(iter((com.get("comments") or {}).values()), [])
     for it in items:

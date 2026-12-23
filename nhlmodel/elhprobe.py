@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .api import DATA
+from . import elhtext
 from .books import Betano, Blocked, parse_betano_json
 
 PRAGUE = ZoneInfo("Europe/Prague")
@@ -80,14 +81,15 @@ def lineup_state(season, oid):
 
 
 def commentary_lineup(season, hid):
-    """When hokej.cz's live commentary posted 'Úvodní sestavy' (None if not yet)."""
+    """(when hokej.cz's live commentary posted 'Úvodní sestavy' or None if not yet, the commentary)."""
     st, _, body = get(COMMENTARY.format(season=season, hid=hid))
     if st != 200:
-        return None
-    items = next(iter((json.loads(body).get("comments") or {}).values()), [])
+        return None, None
+    com = json.loads(body)
+    items = next(iter((com.get("comments") or {}).values()), [])
     times = [it["@attributes"]["written"] for it in items
              if isinstance(it.get("message"), str) and re.search(r"vodní sestavy|těchto sestav", it["message"], re.I)]
-    return min(times) if times else None
+    return (min(times) if times else None), com
 
 
 def append(path, header, row):
@@ -181,20 +183,32 @@ def main():
                     home, away = g["game"].split("-")
                     movers[g["oid"]] = (model.movers(home, ros["rosters"].get("home"))
                                         + model.movers(away, ros["rosters"].get("guest")))
-                    log(f'{g["game"]}: {len(movers[g["oid"]])} players changed line since their last game')
+                    log(f'{g["game"]}: {len(movers[g["oid"]])} players changed line since their last game '
+                        f'({sum(bool(p.get("attended")) for r in ros["rosters"].values() for p in (r or {}).values())}'
+                        ' marked attended)')
                     last_bt = 0.0  # read Betano now, not in up to 10 minutes
             if ("c", g["hid"]) not in seen:
                 try:
-                    w = commentary_lineup(season, g["hid"])
+                    w, com = commentary_lineup(season, g["hid"])
                 except Exception as e:
                     log(f'{g["game"]} commentary check failed: {e}')
-                    w = None
+                    w = com = None
                 if w:
                     seen[("c", g["hid"])] = w
                     mins = round((g["start"] - now).total_seconds() / 60)
                     append(LINEUPS, ["ts", "game", "faceoff", "min_before", "http", "last_modified", "slots", "sig"],
                            [f"{now:%Y-%m-%d %H:%M:%S}", g["game"], f'{g["start"]:%H:%M}', mins, "commentary", w, "", ""])
                     log(f'{g["game"]}: commentary posted lineups at {w[11:16]} (seen {mins} min before faceoff)')
+                    if model and g["oid"] not in movers:  # the lineup file isn't out (or never comes): use the text
+                        home, away = g["game"].split("-")
+                        x, miss = elhtext.rosters(com, home, away)
+                        if x:
+                            movers[g["oid"]] = model.movers(home, x["home"]) + model.movers(away, x["guest"])
+                            last_bt = 0.0
+                            log(f'{g["game"]}: {len(movers[g["oid"]])} players changed line since their last game '
+                                f'(from the text{"; not matched: " + ", ".join(miss) if miss else ""})')
+                        else:
+                            log(f'{g["game"]}: lineup text not usable - {"; ".join(miss)}')
         if not bt.blocked and time.monotonic() - last_bt >= BETANO_EVERY:
             last_bt = time.monotonic()
             got = betano_round(bt, now, games)

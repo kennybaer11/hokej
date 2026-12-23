@@ -61,8 +61,11 @@ class Model:
         """Skaters in today's lineup (one team's part of the onlajny roster file) who changed line."""
         out = []
         prev = self.last_lineup.get(team, {})
+        # 'attended' is filled in only once the game is on: before faceoff nobody has it, and filtering on it
+        # hid every line change until 23 Dec 2026 (8 games, 0 movers; the same files later showed 30+)
+        played = any(p.get("attended") for p in (side_roster or {}).values())
         for slot, p in (side_roster or {}).items():
-            if p.get("position") == "GK" or len(slot) != 3 or not p.get("attended", True):
+            if p.get("position") == "GK" or len(slot) != 3 or (played and not p.get("attended", True)):
                 continue
             pid, line, pos = p["id"], int(slot[1]), "D" if slot[0] == "2" else "F"
             pl, h = prev.get(pid), self.hits.get(pid, [])
