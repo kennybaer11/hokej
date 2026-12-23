@@ -49,6 +49,8 @@ def main(log=print):
         age = sync.peer_age() if sync.enable(log) else None
         if settle:
             st["settle_checked"] = time.time()
+        if age is not None and not st.get("ready"):
+            st["ready"] = _self_check(log)
         if age is None or age < sync.STALE:  # never seen: not set up yet, so don't guess
             return
         due = False
@@ -59,6 +61,36 @@ def main(log=print):
             _take_over(st, games, due, age, log)
     finally:
         STATE.write_text(json.dumps(st), encoding="utf-8")
+
+
+def _self_check(log):
+    """Once, right after installation: is everything here for the first night? The answer goes to
+    the database (sync path log/backup), the only place it can be read from the laptop."""
+    from . import books, ingest
+    from .model import Model
+    out, ok, f = [f"self-check {datetime.now():%Y-%m-%d %H:%M}"], False, None
+    try:
+        if sync.ensure_base(out.append):
+            t = time.monotonic()
+            Model(ingest.load_games())
+            out.append(f"model fitted in {time.monotonic() - t:.0f} s")
+            f = books.Fortuna(log=out.append)
+            url = f.LIST
+            page = f._ctx.new_page()
+            f._goto(page, url)
+            page.wait_for_timeout(8000)
+            n = page.evaluate("() => document.querySelectorAll('a[href^=\"/sazeni/hokej/\"]').length")
+            out.append(f"Fortuna: page open, {n} hockey links")
+            ok = n > 0
+    except Exception as e:
+        out.append(f"error: {e!r}"[:600])
+    finally:
+        if f:
+            f.close()
+    out.append("ready" if ok else "not ready - tried again in an hour")
+    log("\n".join(out))
+    sync.send_log("\n".join(out))
+    return ok
 
 
 def _take_over(st, games, due, age, log):
