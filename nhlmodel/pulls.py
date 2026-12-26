@@ -17,6 +17,7 @@ Only this season counts; until the end of October last season is added, because 
             these are kept apart and not counted in the rates.
 The chance for the next game is the team's record under its CURRENT coach, pulled towards the league's average
 (PRIOR situations' worth of it), because a coach has only a handful of such games.
+clock() answers a second question: three down with 5, 4 or 3 minutes left, will they pull AND somebody score after?
 """
 import json
 from collections import Counter, defaultdict
@@ -109,6 +110,52 @@ def situations(g):
     return out
 
 
+CLOCK = (5, 4, 3)  # minutes left
+CLOCK_PRIOR = 8  # situations' worth of the league's rate; best of 2-16 when each game was predicted from the others
+
+
+def clock(g, side, left):
+    """The side at exactly three down with `left` minutes to play: did it pull from then on (or was the net already
+    empty), and did anybody score after that? None when it was not three down, or only through an empty-net goal."""
+    now = 3600 - 60 * left
+    goals = [tuple(x) for x in g["goals"] if x[0] <= 3600]
+    if _margin(goals, side, now) != 3:
+        return None
+    nets = [(a, min(b, 3600)) for a, b in g["empty"][side] if a < 3600 and b > 2400]
+    nets = [n for n in nets if not _delayed(g, side, *n) and n[1] - n[0] <= MAX_EMPTY]
+    last = max((x for x in goals if x[0] <= now), default=None)
+    if last and last[1] != side and any(a < last[0] <= b for a, b in nets):
+        return None
+    out = [max(a, now) for a, b in nets if b > now and _margin(goals, side, max(a, now)) == 3]
+    after = [s for t, s in goals if out and t > min(out)]
+    return {"pulled": bool(out), "goal": bool(after), "own": side in after, "opp": any(s != side for s in after),
+            "any": any(t > now for t, _ in goals)}
+
+
+def clocks(games):
+    """({league or 'all': {left: counts}}, chance(league, coach, left) of a pull with a goal after it)."""
+    seen = [(g["league"], g["coach"][s], left, r) for g in games if g["season"] in in_use() for s in "ha"
+            for left in CLOCK if (r := clock(g, s, left))]
+    table = defaultdict(lambda: {left: Counter() for left in CLOCK})
+    coach = defaultdict(Counter)
+    for lg, c, left, r in seen:
+        for t in (table["all"][left], table[lg][left], coach[c, left]):
+            t["n"] += 1
+            t["pulled"] += r["pulled"]
+            t["any"] += r["any"]
+            for k in ("goal", "own", "opp"):
+                t[k] += r[k]
+
+    def chance(lg, c, left):
+        a, b, his = table["all"][left], table[lg][left], coach[c, left] if c else Counter()
+        if not a["pulled"]:
+            return None
+        league = (b["pulled"] + 3 * a["pulled"] / a["n"]) / (b["n"] + 3)
+        # how often a goal follows is taken from all leagues together: there are only a few pulls per league
+        return (his["pulled"] + CLOCK_PRIOR * league) / (his["n"] + CLOCK_PRIOR) * a["goal"] / a["pulled"]
+    return dict(table), chance
+
+
 def load(leagues, fetch=True, log=print, reparse=False):
     games = []
     for lg in leagues:
@@ -170,7 +217,7 @@ def teams(games, rows):
     for lg in {r["league"] for r in clean}:
         n, k = rate([r for r in clean if r["league"] == lg])
         lg_rate[lg] = k / n
-    out = []
+    out, chance = [], clocks(games)[1]
     for (lg, t), c in latest.items():
         mine = [r for r in clean if r["league"] == lg and r["team"] == t]
         his = [r for r in clean if r["coach"] == c]  # with other clubs too
@@ -185,7 +232,8 @@ def teams(games, rows):
                     "median_at": ats[len(ats) // 2] if ats else None,
                     "gf": sum(r["en_for"] for r in his if r["pulled"]),
                     "ga": sum(r["en_against"] for r in his if r["pulled"]),
-                    "chance": (k + PRIOR * base) / (n + PRIOR)})
+                    "chance": (k + PRIOR * base) / (n + PRIOR),
+                    **{f"goal{left}": chance(lg, c, left) for left in CLOCK}})
     return sorted(out, key=lambda r: (r["league"], -r["chance"], r["team"]))
 
 
@@ -226,6 +274,13 @@ CREATE TABLE IF NOT EXISTS hockey.pull_team ( -- one row per team: its coach now
     n int, k int, n_here int, k_here int, n_team int, k_team int, pp int, median_at int, gf int, ga int,
     chance numeric, games int, updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (league, team)
 );
+-- a team three down with 5, 4, 3 minutes left: chance that it pulls and somebody scores after that
+ALTER TABLE hockey.pull_team ADD COLUMN IF NOT EXISTS goal5 numeric, ADD COLUMN IF NOT EXISTS goal4 numeric,
+    ADD COLUMN IF NOT EXISTS goal3 numeric;
+CREATE TABLE IF NOT EXISTS hockey.pull_clock ( -- the counts behind it, league 'all' = together
+    league text NOT NULL, minutes int NOT NULL, n int NOT NULL, pulled int NOT NULL, goal int NOT NULL,
+    own int NOT NULL, opp int NOT NULL, any_goal int NOT NULL, PRIMARY KEY (league, minutes)
+);
 CREATE TABLE IF NOT EXISTS hockey.pull_game ( -- fixtures for the "today" list, see nhlmodel/pullgames.py
     league text NOT NULL, start timestamptz NOT NULL, home text NOT NULL, away text NOT NULL,
     PRIMARY KEY (league, start, home)
@@ -233,7 +288,7 @@ CREATE TABLE IF NOT EXISTS hockey.pull_game ( -- fixtures for the "today" list, 
 """
 COLS = ("key league season day team opp home coach late pulled approx at how times empty first first_at en_for "
         "en_against gf ga score_for score_against down").split()
-TCOLS = "league team coach since prev n k n_here k_here n_team k_team pp median_at gf ga chance games".split()
+TCOLS = "league team coach since prev n k n_here k_here n_team k_team pp median_at gf ga chance games goal5 goal4 goal3".split()
 
 
 def push(games, rows, log=print, fixtures=None):
@@ -254,6 +309,10 @@ def push(games, rows, log=print, fixtures=None):
         cur.execute("DELETE FROM hockey.pull_team")
         cur.executemany(f"INSERT INTO hockey.pull ({', '.join(COLS)}) VALUES ({', '.join(['%s'] * len(COLS))})", a)
         cur.executemany(f"INSERT INTO hockey.pull_team ({', '.join(TCOLS)}) VALUES ({', '.join(['%s'] * len(TCOLS))})", b)
+        cur.execute("DELETE FROM hockey.pull_clock")
+        cur.executemany("INSERT INTO hockey.pull_clock VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                        [(lg, left, *(c[k] for k in ("n", "pulled", "goal", "own", "opp", "any")))
+                         for lg, x in clocks(games)[0].items() for left, c in x.items()])
         for lg, fx in (fixtures or {}).items():  # a league that could not be read keeps its old ones
             cur.execute("DELETE FROM hockey.pull_game WHERE league = %s", [lg])
             cur.executemany("INSERT INTO hockey.pull_game (league, start, home, away) VALUES (%s, %s, %s, %s)",
@@ -292,7 +351,7 @@ def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
     pullcoach.assign(games)
     rows = sorted((r for g in games if g["season"] in in_use() for r in situations(g)), key=lambda r: (r["date"], r["league"], r["team"]))
     OUT.write_text(json.dumps({"updated": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%MZ}", "rows": rows,
-                               "teams": teams(games, rows)}, ensure_ascii=False, indent=0), encoding="utf-8")
+                               "teams": teams(games, rows), "clock": clocks(games)[0]}, ensure_ascii=False, indent=0), encoding="utf-8")
     report(games, rows, log)
     if publish:
         gone = [lg for lg in pullfeeds.LEAGUES if not any(g["league"] == lg for g in games)]
