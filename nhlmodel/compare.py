@@ -7,7 +7,8 @@ model's. Once the games are processed (data/processed/<game id>.json) this score
 - log loss of market, model and blends (market + k * (model - market)): the best k says how much
   of the model's disagreement with the market is worth keeping (0 = ignore the model);
 - the line weight replayed (lam_base + w / LINE_WEIGHT * (lam - lam_base)): is a reported line
-  change worth more or less than the 0.5 the backtest chose?
+  change worth more or less than the 0.5 the backtest chose? (rows of players moved down logged from
+  26 Dec 2026 on already use 0.25 for their ice time, so for them this replay is only approximate)
 - the players whose role changed, and the ones where the model disagrees most - where picks come
   from.
 

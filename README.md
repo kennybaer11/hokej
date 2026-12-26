@@ -264,6 +264,8 @@ Line-change spots:
 | demoted | 0.454 | 0.390 | **0.368** |
 
 The raw lineup effect overshoots by about 2×, so `LINE_WEIGHT = 0.5` trusts half of it.
+From 26 Dec 2026 only a quarter of the ice time a player loses by moving down is trusted (`TOI_DOWN = 0.25`): on the
+lines as reported before 46 games, players moved down kept scoring as usual. Retest in January.
 
 Memory: scoring rates weight past games by a mix of a 120-day half-life (70%) and a 480-day one
 (30%). With 120 days alone the model overreacted to early-season form. In Nov–Dec 2026, players

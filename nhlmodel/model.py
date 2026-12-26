@@ -28,7 +28,10 @@ LINE_WEIGHT = 0.5    # fraction of the lineup-implied change to trust (tuned by 
 # The change split in two parts with their own weights (defaults = LINE_WEIGHT, the old behaviour):
 # ice time from the new slot (up / down separately) and the linemates' / PP unit's scoring rate.
 TOI_UP = 0.5
-TOI_DOWN = 0.5
+TOI_DOWN = 0.25     # 26 Dec 2026: with the lines as reported before 46 games (14-22 Dec), players moved down scored
+# 39.9% (usual role 38.8%, weight 0.5 said 35.5%); only ~26% of the implied ice time was really lost. The 0.5 was
+# tuned on the lines actually played, which nobody knows beforehand. Players moved up scored 43.6% (39.7% said): kept.
+# Retest in January.
 MATE_WEIGHT = 0.5
 
 
