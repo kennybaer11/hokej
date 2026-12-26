@@ -16,7 +16,9 @@ Only this season counts; until the end of October last season is added, because 
   late      the deficit became three only by a goal into the empty net. The game is then usually given up, so
             these are kept apart and not counted in the rates.
 The chance for the next game is the team's record under its CURRENT coach, pulled towards the league's average
-(PRIOR situations' worth of it), because a coach has only a handful of such games.
+(PRIOR situations' worth of it), because a coach has only a handful of such games. His record is of both seasons and all
+his clubs, although everything else counts this season only: predicting each situation from the games before it, that
+beat this season alone, for this chance and for clock().
 clock() answers a second question: three down with 5, 4 or 3 minutes left, will they pull, and does somebody score after?
 """
 import json
@@ -25,7 +27,7 @@ from datetime import datetime, timezone
 
 from . import config, pullcoach, pullfeeds, pullgames
 
-FROM, LATEST, MIN_DOWN, PRIOR, MAX_EMPTY = 3000, 3420, 60, 4, 480
+FROM, LATEST, MIN_DOWN, PRIOR, MAX_EMPTY = 3000, 3420, 60, 8, 480
 
 
 def seasons(day=None):
@@ -134,12 +136,12 @@ def clock(g, side, left):
 
 def clocks(games):
     """({league or 'all': {left: counts}}, chance(league, coach, left) of a pull from then on)."""
-    seen = [(g["league"], g["coach"][s], left, r) for g in games if g["season"] in in_use() for s in "ha"
+    seen = [(g["season"] in in_use(), g["league"], g["coach"][s], left, r) for g in games for s in "ha"
             for left in CLOCK if (r := clock(g, s, left))]
     table = defaultdict(lambda: {left: Counter() for left in CLOCK})
     coach = defaultdict(Counter)
-    for lg, c, left, r in seen:
-        for t in (table["all"][left], table[lg][left], coach[c, left]):
+    for counts, lg, c, left, r in seen:  # the coach's own record is of all seasons loaded
+        for t in (table["all"][left], table[lg][left], coach[c, left]) if counts else (coach[c, left],):
             t["n"] += 1
             t["pulled"] += r["pulled"]
             t["any"] += r["any"]
@@ -217,6 +219,9 @@ def teams(games, rows):
         n, k = rate([r for r in clean if r["league"] == lg])
         lg_rate[lg] = k / n
     out, chance = [], clocks(games)[1]
+    career = defaultdict(Counter)
+    for r in coaches(games):
+        career[r["coach"]].update(n=r["n"], k=r["k"])
     for (lg, t), c in latest.items():
         mine = [r for r in clean if r["league"] == lg and r["team"] == t]
         his = [r for r in clean if r["coach"] == c]  # with other clubs too
@@ -231,7 +236,7 @@ def teams(games, rows):
                     "median_at": ats[len(ats) // 2] if ats else None,
                     "gf": sum(r["en_for"] for r in his if r["pulled"]),
                     "ga": sum(r["en_against"] for r in his if r["pulled"]),
-                    "chance": (k + PRIOR * base) / (n + PRIOR),
+                    "chance": (career[c]["k"] + PRIOR * base) / (career[c]["n"] + PRIOR),
                     **{f"pull{left}": chance(lg, c, left) for left in CLOCK}})
     return sorted(out, key=lambda r: (r["league"], -r["chance"], r["team"]))
 
