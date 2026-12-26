@@ -489,9 +489,15 @@ class Fortuna:
             dog.cancel()
 
     def _goto(self, page, url):
-        wait = self.CRAWL_DELAY - (time.monotonic() - self._last)
-        if wait > 0:
+        # the NHL watcher and the World Juniors reader share one crawl delay through this file's time stamp
+        stamp = DATA / "fortuna_last_visit"
+        while True:
+            since = time.time() - stamp.stat().st_mtime if stamp.exists() else 1e9
+            wait = self.CRAWL_DELAY - min(time.monotonic() - self._last if self._last else 1e9, max(since, 0))
+            if wait <= 0:
+                break
             time.sleep(wait)
+        stamp.write_text("")
         resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
         self._last = time.monotonic()
         if resp is not None and resp.status in (403, 429, 451) or "geoblock" in page.title().lower():
@@ -574,7 +580,10 @@ class Fortuna:
             text = page.inner_text("body")
             offers = parse_fortuna(text)
             if offers:
-                save_snapshot("fortuna", home, away, offers, tag)
+                self._save(home, away, offers, tag)
             return offers
         finally:
             page.close()
+
+    def _save(self, home, away, offers, tag):
+        save_snapshot("fortuna", home, away, offers, tag)

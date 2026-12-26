@@ -4,7 +4,9 @@ Idea: the books price player points mostly by name, while the projected lines ar
 faceoff. A player whose line does not fit his price (or who changed line) may be mispriced.
 
 - Prices: Betano's U20 player points (1+ / no point), every 15 min in the last 3 h before a game,
-  otherwise hourly. Prices read by hand at Chance / SazkaBet (data/u20/<day>/prices_HHMM.json) are used
+  otherwise hourly. Fortuna's 1+ point prices (it has no 'no point' side) once an hour; they also stand in
+  for the market when no book has both sides, less its usual margin (1.08, measured 26 Dec on 122 players).
+  If Betano is off, the games come from the hockey.com schedule. Prices read by hand at Chance / SazkaBet (data/u20/<day>/prices_HHMM.json) are used
   too while they are less than 3 h old.
 - Lines: the "Projected Lines" previews on insidetherink.com. They are a writer's projection, not official.
 - Rule (fixed before the first result, 26 Dec 2026):
@@ -17,7 +19,7 @@ faceoff. A player whose line does not fit his price (or who changed line) may be
   (warm-ups included): such players are power-play specialists and their line says little.
 - Results: hockey.com box scores (overtime counts, shootout does not; not in the game lineup = void).
 Nothing goes to Telegram or betken. The weights are a guess and the sample will be small.
-Files in data/u20/: prices.csv, lines.csv, picks.csv, results.csv, games.json, u20.log
+Files in data/u20/: prices.csv (Betano), prices_fortuna.csv, lines.csv, picks.csv, results.csv, games.json, u20.log
 """
 import csv
 import difflib
@@ -35,11 +37,13 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .api import DATA
-from .books import Betano, Blocked, parse_betano_json
+from .books import Betano, Blocked, Fortuna, parse_betano_json
 
 PRAGUE = ZoneInfo("Europe/Prague")
 DIR = DATA / "u20"
 PRICES, LINES, PICKS, RESULTS = (DIR / f"{n}.csv" for n in ("prices", "lines", "picks", "results"))
+PRICES_F = DIR / "prices_fortuna.csv"
+FORTUNA_EVERY, ONE_SIDED_MARGIN = timedelta(hours=1), 1.08
 GAMES, LOG = DIR / "games.json", DIR / "u20.log"
 LEAGUE = "/api/sport/ledni-hokej/mezinarodni/mistrovstvi-sveta-u20/181818/"
 POSTS = ("https://insidetherink.com/wp-json/wp/v2/posts?search=IIHF+WJC+Game+Preview&per_page=20"
@@ -95,11 +99,13 @@ def tokens(name):
 
 def match(name, names):
     """The one entry of `names` that is this player, or None. Exact words, then one name inside the
-    other, then a shared surname nobody else has, then a small spelling difference."""
+    other, then one shared word plus another that starts alike (Mitch / Mitchell), then a small spelling
+    difference. Books write 'Lev Jakub', so a shared word alone may be just a first name."""
     t = tokens(name)
     for test in (lambda n: tokens(n) == t,
                  lambda n: len(tokens(n) & t) >= 2 and (tokens(n) <= t or t <= tokens(n)),
-                 lambda n: any(len(w) >= 4 and w == _surname(n) and w in t for w in t) and _surname(name) in tokens(n),
+                 lambda n: any(len(w) >= 4 for w in tokens(n) & t)
+                 and (len(tokens(n) & t) >= 2 or any(a[:2] == b[:2] for a in tokens(n) - t for b in t - tokens(n))),
                  lambda n: difflib.SequenceMatcher(None, " ".join(sorted(tokens(n))), " ".join(sorted(t))).ratio() >= .88):
         hit = [n for n in names if test(n)]
         if len(hit) == 1:
@@ -109,9 +115,9 @@ def match(name, names):
     return None
 
 
-def _surname(name):
-    w = re.findall(r"\S+", name)
-    return (sorted(tokens(w[-1]), key=len) or [""])[-1] if w else ""
+def same(a, b):
+    """'CZE-NOR' and 'NOR-CZE' are one game: sources differ in who they list first."""
+    return set(a.split("-")) == set(b.split("-"))
 
 
 # ---------------- lines ----------------
@@ -245,6 +251,62 @@ def betano_games(bt):
     return out
 
 
+class U20Fortuna(Fortuna):
+    LIST = "https://www.ifortuna.cz/sazeni/hokej/mezinarodni-11/ms-do-20-let-1"
+
+    def match_url(self, page, home, away):
+        if not self._links:
+            self._goto(page, self.LIST)
+            for _ in range(4):
+                hrefs = page.evaluate("() => [...document.querySelectorAll('a')].map(a => a.getAttribute('href') || '')")
+                code = {v[0]: k for k, v in TEAMS.items()}
+                for h in hrefs:
+                    t = re.search(r"/ms-do-20-let-1/([a-z]+)-u20-([a-z]+)-u20", h)
+                    if t and t[1] in code and t[2] in code:
+                        self._links[frozenset((code[t[1]], code[t[2]]))] = "https://www.ifortuna.cz" + h.split("?")[0]
+                if self._links:
+                    break
+                page.wait_for_timeout(3000)
+        return self._links.get(frozenset((home, away)))
+
+    def _save(self, *a):
+        pass  # not an NHL game: goes to prices_fortuna.csv
+
+
+def fortuna_round(state, games):
+    """Read every game's Fortuna page once an hour. state = {at, offers, off}; offers = {(game, start): {player: price}}"""
+    now = datetime.now(PRAGUE)
+    if state.get("off") == now.date() or state.get("at") and now - state["at"] < FORTUNA_EVERY - timedelta(minutes=2):
+        return
+    state["at"], state["offers"] = now, {}
+    f = None
+    try:
+        f = U20Fortuna(log=log)
+        for g in games:
+            try:
+                offers = f.prices(*g["game"].split("-"))
+            except Blocked:
+                state["off"] = now.date()
+                return
+            except Exception as e:
+                log(f"fortuna {g['game']} failed: {e!r}")
+                if f.dead:
+                    return
+                continue
+            x = {n: q["over"] for n, v in offers.items() for q in v if float(q["point"]) == .5 and q.get("over")}
+            ts = datetime.now(PRAGUE)
+            if x and ts < g["start"]:
+                state["offers"][(g["game"], g["start"])] = x
+                append(PRICES_F, [{"ts": f"{ts:%Y-%m-%d %H:%M}", "start": f"{g['start']:%Y-%m-%d %H:%M}", "game": g["game"],
+                                   "player": n, "over": p} for n, p in x.items()], ["ts", "start", "game", "player", "over"])
+            log(f"{g['game']}: fortuna {len(x)} players")
+    except Exception as e:
+        log(f"fortuna failed: {e!r}")
+    finally:
+        if f:
+            f.close()
+
+
 def manual(game, now):
     """Newest Chance / SazkaBet prices read by hand for this game, if under 3 h old."""
     out = {}
@@ -253,7 +315,7 @@ def manual(game, now):
         if not timedelta(0) <= now - ts <= timedelta(hours=3):
             continue
         for k, v in json.loads(f.read_text(encoding="utf-8")).items():
-            if k.startswith(game + "|"):
+            if same(k.split("|")[0], game):
                 out[v["name"]] = {b: q for b, q in v.items() if b in ("chance", "sazka")}
     return out
 
@@ -269,6 +331,8 @@ def evaluate(lines, prices, prev, pp):
     mu = {}
     for who, books in got.items():
         p = [(1 / o) / (1 / o + 1 / u) for o, u in books.values() if o and u]
+        if not p:
+            p = [1 / o / ONE_SIDED_MARGIN for o, u in books.values() if o]
         if p:
             mu[who] = -math.log(1 - statistics.mean(p))
     if len(mu) < MIN_PRICED:
@@ -297,19 +361,21 @@ def is_pick(r):
     return r["ev"] >= MIN_EV and (r["side"] == "under" or r["price"] <= MAX_OVER)
 
 
-def check(g, lines, offers, now, pp):
+def check(g, lines, offers, now, pp, fortuna=None):
     """Log new picks for one game (once per game, player and side)."""
     picked = read(PICKS)
-    done = {(p["start"], p["game"], p["player"], p["side"]) for p in picked}
+    done = {(p["start"], p["team"], p["player"], p["side"]) for p in picked}
     prices = {n: {"betano": next(([q["over"], q["under"]] for q in v if float(q["point"]) == .5), [None, None])} for n, v in offers.items()}
     for n, v in manual(g["game"], now).items():
         prices.setdefault(match(n, list(prices)) or n, {}).update(v)
+    for n, over in (fortuna or {}).items():
+        prices.setdefault(match(n, list(prices)) or n, {})["fortuna"] = [over, None]
     start, new, seen = f"{g['start']:%Y-%m-%d %H:%M}", [], 0
     for team, slots in lines.items():
         rows = evaluate(slots, prices, previous_slots(team, g["day"]), pp)
         seen += len({r["player"] for r in rows})
-        room = MAX_PER_TEAM - sum(p["start"] == start and p["game"] == g["game"] and p["team"] == team for p in picked)
-        fresh = [r for r in sorted(rows, key=lambda r: -r["ev"]) if is_pick(r) and (start, g["game"], r["player"], r["side"]) not in done]
+        room = MAX_PER_TEAM - sum(p["start"] == start and p["team"] == team for p in picked)
+        fresh = [r for r in sorted(rows, key=lambda r: -r["ev"]) if is_pick(r) and (start, team, r["player"], r["side"]) not in done]
         for r in fresh[:max(room, 0)]:
             new.append({"logged_at": f"{now:%Y-%m-%d %H:%M}", "start": start, "game": g["game"], "team": team, **r})
     if new:
@@ -335,7 +401,7 @@ def settle(results, quiet=False):
                 pts = res["points"].get(match(who, list(res["points"])), 0)
                 won = pts >= 1 if p["side"] == "over" else pts == 0
                 p.update(status="win" if won else "loss", pts=pts, profit=round(float(p["price"]) - 1, 2) if won else -1.0)
-        later = [x for x in prices if x["game"] == p["game"] and x["start"] == p["start"] and p["logged_at"] < x["ts"] <= p["start"]
+        later = [x for x in prices if same(x["game"], p["game"]) and x["start"] == p["start"] and p["logged_at"] < x["ts"] <= p["start"]
                  and x[p["side"]]]
         w = match(p["player"], sorted({x["player"] for x in later})) if later else None
         if w:
@@ -356,26 +422,54 @@ def settle(results, quiet=False):
 
 
 # ---------------- loop ----------------
-def one_round(bt, now, pp, lines_cache):
+def scheduled(now):
+    """The next day's games from hockey.com, for when Betano is off."""
+    out = []
+    for s in schedule():
+        start = datetime.fromisoformat(s["start"])
+        if now < start < now + timedelta(hours=24):
+            seen = [p["game"] for p in read(PRICES) + read(PRICES_F) if same(p["game"], "-".join(s["teams"]))]  # keep Betano's order
+            out.append({"game": seen[-1] if seen else "-".join(s["teams"]), "url": None, "start": start.astimezone(PRAGUE)})
+    return sorted(out, key=lambda g: g["start"])
+
+
+def one_round(bt, now, pp, lines_cache, fo):
     """Read lines and prices once. Returns the games still to come within a day."""
     try:
         lines_cache.update(previews())
     except Exception as e:
         log(f"previews failed: {e}")
-    games = [g for g in betano_games(bt) if now < g["start"] < now + timedelta(hours=24)]
+    try:
+        games = [g for g in betano_games(bt) if now < g["start"] < now + timedelta(hours=24)]
+    except Exception as e:
+        if not isinstance(e, Blocked):
+            log(f"betano league page failed: {e!r}")
+        games = scheduled(now)
+    offers = {}
     for g in games:
+        try:
+            offers[g["game"]] = parse_betano_json(bt._get("/api" + g["url"])) if g["url"] else {}
+        except Exception as e:
+            offers[g["game"]] = {}
+            if not isinstance(e, Blocked):
+                log(f"betano {g['game']} failed: {e!r}")
+        rows = [{"ts": f"{now:%Y-%m-%d %H:%M}", "start": f"{g['start']:%Y-%m-%d %H:%M}", "game": g["game"], "player": n,
+                 "line": q["point"], "over": q["over"], "under": q["under"]} for n, v in offers[g["game"]].items() for q in v]
+        if rows:
+            append(PRICES, rows, ["ts", "start", "game", "player", "line", "over", "under"])
+    fortuna_round(fo, games)
+    now = datetime.now(PRAGUE)
+    for g in games:
+        if now >= g["start"]:
+            continue
         # the previews carry the local date in Alberta
         g["day"] = f"{g['start'].astimezone(ZoneInfo('America/Edmonton')):%Y-%m-%d}"
         lines = lines_cache.get((g["day"], frozenset(g["game"].split("-"))))
         if lines:
             save_lines(g["day"], g["game"], lines, now)
-        offers = parse_betano_json(bt._get("/api" + g["url"]))
-        rows = [{"ts": f"{now:%Y-%m-%d %H:%M}", "start": f"{g['start']:%Y-%m-%d %H:%M}", "game": g["game"], "player": n,
-                 "line": q["point"], "over": q["over"], "under": q["under"]} for n, v in offers.items() for q in v]
-        if rows:
-            append(PRICES, rows, ["ts", "start", "game", "player", "line", "over", "under"])
-        seen, new = check(g, lines, offers, now, pp) if lines else (0, [])
-        log(f"{g['game']} {g['start']:%H:%M}: betano {len(offers)} players, lines {'in' if lines else 'not out'}, "
+        fx = fo.get("offers", {}).get((g["game"], g["start"]), {})
+        seen, new = check(g, lines, offers[g["game"]], now, pp, fx) if lines else (0, [])
+        log(f"{g['game']} {g['start']:%H:%M}: betano {len(offers[g['game']])} players, fortuna {len(fx)}, lines {'in' if lines else 'not out'}, "
             f"{seen} compared, {len(new)} new picks")
     return games
 
@@ -396,7 +490,7 @@ def main():
         lock.bind(("127.0.0.1", 47615))
     except OSError:
         return
-    bt, lines, last_day = Betano(log=log), {}, now.date()
+    bt, lines, last_day, fo = Betano(log=log), {}, now.date(), {}
     pp = {}
     settled_at = None
     while datetime.now(PRAGUE) < END:
@@ -416,7 +510,7 @@ def main():
                 log(f"results failed: {e!r}")
         games = []
         try:
-            games = one_round(bt, now, pp, lines)
+            games = one_round(bt, now, pp, lines, fo)
         except Blocked:
             pass
         except Exception as e:
