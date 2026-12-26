@@ -168,6 +168,7 @@ situation and how the chance for the next game is worked out is described at the
 - `pullfeeds.py` reads the official game reports (`data/pulls/`). Czechia publishes only each goalie's minutes, so
   the time is worked out from them, the goals, the penalties and the commentary; `approx` marks an estimate.
   The Danish report leaves out roughly one pull in six.
+- `pullgames.py` reads the fixtures of the next ten days for the page's "Today" list (Prague time).
 - `pullcoach.py` has the coaches. Finland and Germany do not name them in the report: past changes are typed in
   (`SEED`), new ones are looked up on Wikipedia and penny-del.org. The other leagues name the coach per game.
 

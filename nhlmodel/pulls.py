@@ -19,7 +19,7 @@ import json
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
-from . import config, pullcoach, pullfeeds
+from . import config, pullcoach, pullfeeds, pullgames
 
 FROM, MIN_DOWN, PRIOR, MAX_EMPTY = 3000, 60, 4, 480
 SEASONS = (2025, 2026)
@@ -205,13 +205,17 @@ CREATE TABLE IF NOT EXISTS hockey.pull_team ( -- one row per team: its coach now
     n int, k int, n_here int, k_here int, n_team int, k_team int, pp int, median_at int, gf int, ga int,
     chance numeric, games int, updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (league, team)
 );
+CREATE TABLE IF NOT EXISTS hockey.pull_game ( -- fixtures for the "today" list, see nhlmodel/pullgames.py
+    league text NOT NULL, start timestamptz NOT NULL, home text NOT NULL, away text NOT NULL,
+    PRIMARY KEY (league, start, home)
+);
 """
 COLS = ("key league season day team opp home coach late pulled approx at how times empty first first_at en_for "
         "en_against gf ga score_for score_against down").split()
 TCOLS = "league team coach since prev n k n_here k_here n_team k_team pp median_at gf ga chance games".split()
 
 
-def push(games, rows, log=print):
+def push(games, rows, log=print, fixtures=None):
     """Replace both tables in betken.cz's database in one transaction."""
     url = config.get("DATABASE_URL")
     if not url:
@@ -229,7 +233,12 @@ def push(games, rows, log=print):
         cur.execute("DELETE FROM hockey.pull_team")
         cur.executemany(f"INSERT INTO hockey.pull ({', '.join(COLS)}) VALUES ({', '.join(['%s'] * len(COLS))})", a)
         cur.executemany(f"INSERT INTO hockey.pull_team ({', '.join(TCOLS)}) VALUES ({', '.join(['%s'] * len(TCOLS))})", b)
-    log(f"pulls: published {len(a)} situations, {len(b)} teams")
+        for lg, fx in (fixtures or {}).items():  # a league that could not be read keeps its old ones
+            cur.execute("DELETE FROM hockey.pull_game WHERE league = %s", [lg])
+            cur.executemany("INSERT INTO hockey.pull_game (league, start, home, away) VALUES (%s, %s, %s, %s)",
+                            [(lg, *g) for g in fx])
+    log(f"pulls: published {len(a)} situations, {len(b)} teams"
+        + (f", {sum(map(len, fixtures.values()))} coming games" if fixtures else ""))
 
 
 def start_daily(log=print, every_h=20):
@@ -269,5 +278,5 @@ def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
         if gone:  # both tables are replaced whole
             log(f"pulls: not published, no games of {', '.join(gone)}")
         else:
-            push(games, rows, log)
+            push(games, rows, log, pullgames.read_all(log) if fetch else None)
     return games, rows
