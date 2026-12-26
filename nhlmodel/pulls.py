@@ -236,6 +236,31 @@ def teams(games, rows):
     return sorted(out, key=lambda r: (r["league"], -r["chance"], r["team"]))
 
 
+def coaches(games):
+    """The pull record of every coach, one row per season and club, in all seasons loaded: what to expect of him when
+    he turns up somewhere else. Same counting as everywhere."""
+    out = {}
+    for g in games:
+        for s, t in (("h", "home"), ("a", "away")):
+            if c := g["coach"][s]:
+                r = out.setdefault((c, g["season"], g["league"], g[t]), {
+                    "coach": c, "season": g["season"], "league": g["league"], "team": g[t], "games": 0, "n": 0, "k": 0,
+                    "pp": 0, "ats": [], "scored": 0, "conceded": 0, "first_day": g["date"], "last_day": g["date"]})
+                r["games"] += 1
+                r["first_day"], r["last_day"] = min(r["first_day"], g["date"]), max(r["last_day"], g["date"])
+        for x in situations(g):
+            if x["coach"] and not x["late"]:
+                r = out[x["coach"], g["season"], g["league"], x["team"]]
+                r["n"] += 1
+                if x["pulled"]:
+                    r["k"] += 1
+                    r["pp"] += x["how"] == "pp"
+                    r["ats"].append(x["at"])
+                    r["scored"] += x["first"] == "for"
+                    r["conceded"] += x["first"] == "against"
+    return [{**r, "ats": sorted(r["ats"])} for _, r in sorted(out.items())]
+
+
 mmss = lambda t: "-" if t is None else "%d:%02d" % divmod(int(t), 60)
 
 
@@ -280,6 +305,11 @@ CREATE TABLE IF NOT EXISTS hockey.pull_clock ( -- the counts behind it, league '
     league text NOT NULL, minutes int NOT NULL, n int NOT NULL, pulled int NOT NULL, goal int NOT NULL,
     own int NOT NULL, opp int NOT NULL, any_goal int NOT NULL, PRIMARY KEY (league, minutes)
 );
+CREATE TABLE IF NOT EXISTS hockey.pull_coach ( -- every coach's record per season and club; older seasons are kept
+    coach text NOT NULL, season int NOT NULL, league text NOT NULL, team text NOT NULL, games int NOT NULL,
+    n int NOT NULL, k int NOT NULL, pp int NOT NULL, ats int[] NOT NULL, scored int NOT NULL, conceded int NOT NULL,
+    first_day date NOT NULL, last_day date NOT NULL, PRIMARY KEY (coach, season, league, team)
+);
 CREATE TABLE IF NOT EXISTS hockey.pull_game ( -- fixtures for the "today" list, see nhlmodel/pullgames.py
     league text NOT NULL, start timestamptz NOT NULL, home text NOT NULL, away text NOT NULL,
     PRIMARY KEY (league, start, home)
@@ -288,6 +318,9 @@ CREATE TABLE IF NOT EXISTS hockey.pull_game ( -- fixtures for the "today" list, 
 COLS = ("key league season day team opp home coach late pulled approx at how times empty first first_at en_for "
         "en_against gf ga score_for score_against down").split()
 TCOLS = "league team coach since prev n k n_here k_here n_team k_team pp median_at gf ga chance games pull5 pull4 pull3".split()
+
+
+CCOLS = "coach season league team games n k pp ats scored conceded first_day last_day".split()
 
 
 def push(games, rows, log=print, fixtures=None):
@@ -312,6 +345,9 @@ def push(games, rows, log=print, fixtures=None):
         cur.executemany("INSERT INTO hockey.pull_clock VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                         [(lg, left, *(c[k] for k in ("n", "pulled", "goal", "own", "opp", "any")))
                          for lg, x in clocks(games)[0].items() for left, c in x.items()])
+        cur.execute("DELETE FROM hockey.pull_coach WHERE season = ANY(%s)", [sorted({g["season"] for g in games})])
+        cur.executemany(f"INSERT INTO hockey.pull_coach ({', '.join(CCOLS)}) VALUES ({', '.join(['%s'] * len(CCOLS))})",
+                        [[r[c] for c in CCOLS] for r in coaches(games)])
         for lg, fx in (fixtures or {}).items():  # a league that could not be read keeps its old ones
             cur.execute("DELETE FROM hockey.pull_game WHERE league = %s", [lg])
             cur.executemany("INSERT INTO hockey.pull_game (league, start, home, away) VALUES (%s, %s, %s, %s)",
@@ -350,7 +386,8 @@ def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
     pullcoach.assign(games)
     rows = sorted((r for g in games if g["season"] in in_use() for r in situations(g)), key=lambda r: (r["date"], r["league"], r["team"]))
     OUT.write_text(json.dumps({"updated": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%MZ}", "rows": rows,
-                               "teams": teams(games, rows), "clock": clocks(games)[0]}, ensure_ascii=False, indent=0), encoding="utf-8")
+                               "teams": teams(games, rows), "clock": clocks(games)[0],
+                               "coaches": coaches(games)}, ensure_ascii=False, indent=0), encoding="utf-8")
     report(games, rows, log)
     if publish:
         gone = [lg for lg in pullfeeds.LEAGUES if not any(g["league"] == lg for g in games)]
