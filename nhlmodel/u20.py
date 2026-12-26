@@ -1,0 +1,431 @@
+"""World Juniors (U20) paper picks - log only:  py -m nhlmodel.u20 [--once | --report]
+
+Idea: the books price player points mostly by name, while the projected lines are public hours before
+faceoff. A player whose line does not fit his price (or who changed line) may be mispriced.
+
+- Prices: Betano's U20 player points (1+ / no point), every 15 min in the last 3 h before a game,
+  otherwise hourly. Prices read by hand at Chance / SazkaBet (data/u20/<day>/prices_HHMM.json) are used
+  too while they are less than 3 h old.
+- Lines: the "Projected Lines" previews on insidetherink.com. They are a writer's projection, not official.
+- Rule (fixed before the first result, 26 Dec 2026):
+    market mu = -ln(1 - no-vig chance of 1+ point), averaged over the books
+    role mu   = the team's total market mu x the share of his line (SHARE, from 406 Extraliga team-games)
+    fair mu   = market mu^0.7 x role mu^0.3;  a pick when EV at the best price >= 3%,
+    at most the 2 best per team, and no '1+ point' above 5.00 (long shots carry most of the margin, so
+    their no-vig chance is too high)
+  No 'no point' pick on a defenceman, 4th-line or extra forward who has a power-play point in an earlier game here
+  (warm-ups included): such players are power-play specialists and their line says little.
+- Results: hockey.com box scores (overtime counts, shootout does not; not in the game lineup = void).
+Nothing goes to Telegram or betken. The weights are a guess and the sample will be small.
+Files in data/u20/: prices.csv, lines.csv, picks.csv, results.csv, games.json, u20.log
+"""
+import csv
+import difflib
+import html
+import json
+import math
+import re
+import statistics
+import sys
+import time
+import unicodedata
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from .api import DATA
+from .books import Betano, Blocked, parse_betano_json
+
+PRAGUE = ZoneInfo("Europe/Prague")
+DIR = DATA / "u20"
+PRICES, LINES, PICKS, RESULTS = (DIR / f"{n}.csv" for n in ("prices", "lines", "picks", "results"))
+GAMES, LOG = DIR / "games.json", DIR / "u20.log"
+LEAGUE = "/api/sport/ledni-hokej/mezinarodni/mistrovstvi-sveta-u20/181818/"
+POSTS = ("https://insidetherink.com/wp-json/wp/v2/posts?search=IIHF+WJC+Game+Preview&per_page=20"
+         "&_fields=link,date,title,content")
+SITE = "https://www.hockey.com/world-juniors/2027"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36"
+MIN_EV, ROLE_WEIGHT, MIN_PRICED, MAX_OVER, MAX_PER_TEAM = 0.03, 0.3, 8, 5.0, 2
+SHARE = {"F1": .086, "F2": .082, "F3": .052, "F4": .029, "F5": .020, "D1": .048, "D2": .037, "D3": .037, "D4": .015}
+TEAMS = {"CZE": ("cesko", "Czechia"), "NOR": ("norsko", "Norway"), "SWE": ("svedsko", "Sweden"),
+         "FIN": ("finsko", "Finland"), "CAN": ("kanada", "Canada"), "SUI": ("svycarsko", "Switzerland"),
+         "USA": ("usa", "United States"), "GER": ("nemecko", "Germany"), "SVK": ("slovensko", "Slovakia"),
+         "LAT": ("lotyssko", "Latvia")}
+ENGLISH = {**{v[1].lower(): k for k, v in TEAMS.items()}, "usa": "USA", "czech republic": "CZE", "united state": "USA"}
+PICK_FIELDS = ["logged_at", "start", "game", "team", "player", "slot", "prev_slot", "side", "book", "price",
+               "p_est", "p_market", "ev", "role_mu", "market_mu", "pp_points"]
+END = datetime(2027, 1, 7, tzinfo=PRAGUE)
+
+
+def log(msg):
+    line = f"{datetime.now(PRAGUE):%Y-%m-%d %H:%M:%S} {msg}"
+    if sys.stdout:  # None under pythonw
+        print(line.encode(sys.stdout.encoding or "utf-8", "replace").decode(sys.stdout.encoding or "utf-8"), flush=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def get(url):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=30).read().decode("utf-8", "replace")
+
+
+def append(path, rows, fields):
+    new = not path.exists()
+    with open(path, "a", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fields)
+        if new:
+            w.writeheader()
+        w.writerows(rows)
+
+
+def read(path):
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+# ---------------- names ----------------
+def tokens(name):
+    s = name.translate(str.maketrans({"ø": "o", "Ø": "O", "æ": "ae", "ł": "l", "đ": "d", "ß": "ss"}))
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower().replace(".", "").replace("'", "")
+    return frozenset(re.findall(r"[a-z]+", s.replace("-", " ")))
+
+
+def match(name, names):
+    """The one entry of `names` that is this player, or None. Exact words, then one name inside the
+    other, then a shared surname nobody else has, then a small spelling difference."""
+    t = tokens(name)
+    for test in (lambda n: tokens(n) == t,
+                 lambda n: len(tokens(n) & t) >= 2 and (tokens(n) <= t or t <= tokens(n)),
+                 lambda n: any(len(w) >= 4 and w == _surname(n) and w in t for w in t) and _surname(name) in tokens(n),
+                 lambda n: difflib.SequenceMatcher(None, " ".join(sorted(tokens(n))), " ".join(sorted(t))).ratio() >= .88):
+        hit = [n for n in names if test(n)]
+        if len(hit) == 1:
+            return hit[0]
+        if hit:
+            return None
+    return None
+
+
+def _surname(name):
+    w = re.findall(r"\S+", name)
+    return (sorted(tokens(w[-1]), key=len) or [""])[-1] if w else ""
+
+
+# ---------------- lines ----------------
+def parse_lines(text):
+    """{team: {player: slot}} from one preview. Rows of three = forward lines, of two = pairs, a single
+    name before the pairs = 13th forward; the last two singles are the goalies."""
+    out = {}
+    for name, body in re.findall(r"(?is)<h2[^>]*>\s*((?:(?!</h2>).)*?)\s*Projected Lines\s*</h2>(.*?)(?=<h2|$)", text):
+        team = ENGLISH.get(re.sub(r"<[^>]+>", "", html.unescape(name)).strip().lower())
+        if not team:
+            continue
+        body = re.sub(r"(?i)<br\s*/?>|</p>", "\n", body)
+        rows = [re.split(r"\s+[–—-]\s+", r.strip()) for r in html.unescape(re.sub(r"<[^>]+>", "", body)).split("\n") if r.strip()]
+        slots, f, d, tail = {}, 0, 0, []
+        for r in rows:
+            r = [x.strip() for x in r if x.strip()]
+            if len(r) == 3 and d == 0:
+                f += 1
+                slots.update({x: f"F{min(f, 5)}" for x in r})
+            elif len(r) == 2:
+                d += 1
+                slots.update({x: f"D{min(d, 4)}" for x in r})
+            elif len(r) == 1 and d == 0:
+                slots[r[0]] = "F5"
+            elif len(r) == 1:
+                tail.append(r[0])
+        slots.update({x: "D4" for x in tail[:-2]})
+        if f >= 3 and d >= 2:
+            out[team] = slots
+    return out
+
+
+def previews():
+    """{(day, frozenset of teams): {team: {player: slot}}} from the newest previews."""
+    out = {}
+    for p in json.loads(get(POSTS)):
+        m = re.search(r"-(\d+)-(\d+)-(\d{4})/?$", p["link"])
+        if not m or "wjc-game-preview" not in p["link"]:
+            continue
+        x = parse_lines(p["content"]["rendered"])
+        if len(x) == 2:
+            out[(f"{m[3]}-{int(m[1]):02d}-{int(m[2]):02d}", frozenset(x))] = x
+    return out
+
+
+def save_lines(day, game, lines, now):
+    old = {(r["day"], r["game"], r["team"], r["player"]): r["slot"] for r in read(LINES)}
+    rows = [{"ts": f"{now:%Y-%m-%d %H:%M}", "day": day, "game": game, "team": t, "player": p, "slot": s}
+            for t, x in lines.items() for p, s in x.items() if old.get((day, game, t, p)) != s]
+    if rows:
+        append(LINES, rows, ["ts", "day", "game", "team", "player", "slot"])
+        log(f"{game}: projected lines saved ({len(rows)} players new or moved)")
+
+
+def previous_slots(team, day):
+    rows = [r for r in read(LINES) if r["team"] == team and r["day"] < day]
+    last = max((r["day"] for r in rows), default=None)
+    return {r["player"]: r["slot"] for r in rows if r["day"] == last}
+
+
+# ---------------- games and results (hockey.com) ----------------
+def schedule():
+    """[{id, start (UTC iso), teams}] for every game including the warm-ups."""
+    out = {}
+    for name, gid, start in re.findall(r'"@type":"SportsEvent".{0,200}?"name":"([^"]+?), World Juniors 2027".*?/games/(\d+)",.*?"startDate":"([^"]+)"',
+                                       get(SITE + "/schedule")):
+        t = [ENGLISH.get(x.strip().lower()) for x in re.split(r"\s+vs\.?\s+", name)]
+        if len(t) == 2 and all(t):
+            out[gid] = {"id": gid, "start": datetime.fromisoformat(start).astimezone(PRAGUE).isoformat(), "teams": t}
+    return list(out.values())
+
+
+def parse_result(s):
+    """{final, points, pp, lineup, goals} from a game page. Players go by their shown name: those without
+    a page of their own on the site are not linked."""
+    s = re.sub(r"(?s)<(script|style).*?</\1>", "", s)
+    title = re.search(r"<title>(.*?)</title>", s, re.S)
+    final = bool(title and "(Final" in title[1])
+    points, pp = defaultdict(int), defaultdict(int)
+    i = s.find(">Goals</h2>")
+    j = s.find("Box score</h2>", i)
+    for period, body in re.findall(r"(?s)<h3[^>]*>([^<]*)</h3><ul[^>]*>(.*?)</ul>", s[i:j] if i >= 0 else ""):
+        if "shootout" in period.lower():
+            continue
+        for li in body.split("<li ")[1:]:
+            t = re.sub(r"(?s)<!--.*?-->|<span title=\"[^\"]*Draft[^\"]*\".*?</span>|<a [^>]*hockeytech.*?</a>", "", li)
+            t = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "|", t)))
+            m = re.search(r"\d+:\d\d[\s|]*([^|]+)", t)
+            who = [m[1].strip()] if m else []
+            a = re.search(r"Assists?[\s|]*·(.*)", t)
+            if a:  # 'A , B' - whatever follows the last name (goalie, score) is not an assist
+                who += [x[1].strip() for x in (re.search(r"([^|\s][^|]*)", y.strip(" |")) for y in a[1].split(",")[:2]) if x]
+            for w in who:
+                points[w] += 1
+                pp[w] += ">PP<" in li
+    lineup = [html.unescape(w).strip() for b in re.findall(r"(?s)Game lineup.*?</details>", s)
+              for w in re.findall(r"<span[^>]*>\d+</span><(?:a|span)[^>]*>([^<]+)<", b)]
+    score = re.search(r"(\d+), [^(]*?(\d+) \(Final", title[1]) if final else None
+    return {"final": final, "points": dict(points), "pp": {k: v for k, v in pp.items() if v}, "lineup": lineup,
+            "goals": int(score[1]) + int(score[2]) if score else None}
+
+
+def update_results(now):
+    """Box scores of finished games, each downloaded once it is final. {id: {...}}"""
+    have = json.loads(GAMES.read_text(encoding="utf-8")) if GAMES.exists() else {}
+    for g in schedule():
+        if have.get(g["id"], {}).get("final") or datetime.fromisoformat(g["start"]) + timedelta(hours=2, minutes=15) > now:
+            continue
+        time.sleep(1)
+        try:
+            r = parse_result(get(f"{SITE}/games/{g['id']}"))
+        except Exception as e:
+            log(f"result {g['id']} failed: {e}")
+            continue
+        if r["final"] and len(r["lineup"]) >= 30:
+            have[g["id"]] = {**g, **r}
+    GAMES.write_text(json.dumps(have, ensure_ascii=False), encoding="utf-8")
+    return have
+
+
+# ---------------- prices ----------------
+def betano_games(bt):
+    out = []
+    for b in bt._get(LEAGUE).get("blocks", []):
+        for e in b.get("events", []):
+            t = re.match(r"/zapas-sance/(.+?)-u20-(.+?)-u20/", e.get("url", ""))
+            code = {v[0]: k for k, v in TEAMS.items()}
+            if t and t[1] in code and t[2] in code and e.get("startTime"):
+                out.append({"game": f"{code[t[1]]}-{code[t[2]]}", "url": e["url"],
+                            "start": datetime.fromtimestamp(e["startTime"] / 1000, PRAGUE)})
+    return out
+
+
+def manual(game, now):
+    """Newest Chance / SazkaBet prices read by hand for this game, if under 3 h old."""
+    out = {}
+    for f in sorted(DIR.glob("20*-*-*/prices_*.json")):
+        ts = datetime.strptime(f.parent.name + f.stem[-4:], "%Y-%m-%d%H%M").replace(tzinfo=PRAGUE)
+        if not timedelta(0) <= now - ts <= timedelta(hours=3):
+            continue
+        for k, v in json.loads(f.read_text(encoding="utf-8")).items():
+            if k.startswith(game + "|"):
+                out[v["name"]] = {b: q for b, q in v.items() if b in ("chance", "sazka")}
+    return out
+
+
+def evaluate(lines, prices, prev, pp):
+    """One team. prices = {player: {book: [over, under]}}; returns a row per player and side with a price."""
+    got = {}
+    for name, books in prices.items():
+        who = match(name, list(lines))
+        if who:
+            for b, q in books.items():
+                got.setdefault(who, {})[b] = q
+    mu = {}
+    for who, books in got.items():
+        p = [(1 / o) / (1 / o + 1 / u) for o, u in books.values() if o and u]
+        if p:
+            mu[who] = -math.log(1 - statistics.mean(p))
+    if len(mu) < MIN_PRICED:
+        return []
+    total = sum(mu.values()) / sum(SHARE[lines[w]] for w in mu)
+    rows = []
+    for who, m in mu.items():
+        slot = lines[who]
+        role = total * SHARE[slot]
+        p1 = 1 - math.exp(-(m ** (1 - ROLE_WEIGHT)) * role ** ROLE_WEIGHT)
+        pw = match(who, list(prev)) if prev else None
+        ppn = pp.get(match(who, list(pp)), 0)
+        for side, p, pm in (("over", p1, 1 - math.exp(-m)), ("under", 1 - p1, math.exp(-m))):
+            q = [(v[side == "under"], b) for b, v in got[who].items() if v[side == "under"]]
+            if q:
+                price, book = max(q)
+                rows.append({"player": who, "slot": slot, "prev_slot": prev.get(pw, "") if pw else "", "side": side,
+                             "book": book, "price": price, "p_est": round(p, 4), "p_market": round(pm, 4),
+                             "ev": round(p * price - 1, 4), "role_mu": round(role, 3), "market_mu": round(m, 3), "pp_points": ppn})
+    return rows
+
+
+def is_pick(r):
+    if r["side"] == "under" and r["slot"] not in ("F1", "F2", "F3") and r["pp_points"]:
+        return False
+    return r["ev"] >= MIN_EV and (r["side"] == "under" or r["price"] <= MAX_OVER)
+
+
+def check(g, lines, offers, now, pp):
+    """Log new picks for one game (once per game, player and side)."""
+    picked = read(PICKS)
+    done = {(p["start"], p["game"], p["player"], p["side"]) for p in picked}
+    prices = {n: {"betano": next(([q["over"], q["under"]] for q in v if float(q["point"]) == .5), [None, None])} for n, v in offers.items()}
+    for n, v in manual(g["game"], now).items():
+        prices.setdefault(match(n, list(prices)) or n, {}).update(v)
+    start, new, seen = f"{g['start']:%Y-%m-%d %H:%M}", [], 0
+    for team, slots in lines.items():
+        rows = evaluate(slots, prices, previous_slots(team, g["day"]), pp)
+        seen += len({r["player"] for r in rows})
+        room = MAX_PER_TEAM - sum(p["start"] == start and p["game"] == g["game"] and p["team"] == team for p in picked)
+        fresh = [r for r in sorted(rows, key=lambda r: -r["ev"]) if is_pick(r) and (start, g["game"], r["player"], r["side"]) not in done]
+        for r in fresh[:max(room, 0)]:
+            new.append({"logged_at": f"{now:%Y-%m-%d %H:%M}", "start": start, "game": g["game"], "team": team, **r})
+    if new:
+        append(PICKS, new, PICK_FIELDS)
+    for r in new:
+        log(f"U20 PAPER PICK {g['game']} {r['player']} ({r['team']} {r['prev_slot'] + '->' if r['prev_slot'] else ''}{r['slot']}) "
+            f"{'1+ point' if r['side'] == 'over' else 'no point'} @ {r['price']} {r['book']}, est {r['p_est']:.0%}, EV {r['ev']:+.0%}")
+    return seen, new
+
+
+# ---------------- settle ----------------
+def settle(results, quiet=False):
+    picks, prices, out = read(PICKS), read(PRICES), []
+    for p in picks:
+        res = next((r for r in results.values() if r["final"] and set(r["teams"]) == set(p["game"].split("-"))
+                    and abs(datetime.fromisoformat(r["start"]) - datetime.strptime(p["start"], "%Y-%m-%d %H:%M").replace(tzinfo=PRAGUE)) < timedelta(hours=12)), None)
+        p.update(status="pending", pts="", profit="", close_price="", clv="")
+        if res:
+            who = match(p["player"], res["lineup"])
+            if not who:
+                p.update(status="void", profit=0.0)
+            else:
+                pts = res["points"].get(match(who, list(res["points"])), 0)
+                won = pts >= 1 if p["side"] == "over" else pts == 0
+                p.update(status="win" if won else "loss", pts=pts, profit=round(float(p["price"]) - 1, 2) if won else -1.0)
+        later = [x for x in prices if x["game"] == p["game"] and x["start"] == p["start"] and p["logged_at"] < x["ts"] <= p["start"]
+                 and x[p["side"]]]
+        w = match(p["player"], sorted({x["player"] for x in later})) if later else None
+        if w:
+            c = float(max((x for x in later if x["player"] == w), key=lambda x: x["ts"])[p["side"]])
+            p.update(close_price=c, clv=round(float(p["price"]) / c - 1, 4))
+        out.append(p)
+    if out:
+        with open(RESULTS, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, PICK_FIELDS + ["status", "pts", "profit", "close_price", "clv"])
+            w.writeheader()
+            w.writerows(out)
+    if not quiet:
+        for side in ("over", "under"):
+            d = [p for p in out if p["side"] == side and p["status"] in ("win", "loss")]
+            log(f"U20 paper {side}: {sum(p['side'] == side for p in out)} picks, {len(d)} settled, "
+                f"{sum(p['status'] == 'win' for p in d)} won, {sum(p['profit'] for p in d):+.2f}u")
+    return out
+
+
+# ---------------- loop ----------------
+def one_round(bt, now, pp, lines_cache):
+    """Read lines and prices once. Returns the games still to come within a day."""
+    try:
+        lines_cache.update(previews())
+    except Exception as e:
+        log(f"previews failed: {e}")
+    games = [g for g in betano_games(bt) if now < g["start"] < now + timedelta(hours=24)]
+    for g in games:
+        # the previews carry the local date in Alberta
+        g["day"] = f"{g['start'].astimezone(ZoneInfo('America/Edmonton')):%Y-%m-%d}"
+        lines = lines_cache.get((g["day"], frozenset(g["game"].split("-"))))
+        if lines:
+            save_lines(g["day"], g["game"], lines, now)
+        offers = parse_betano_json(bt._get("/api" + g["url"]))
+        rows = [{"ts": f"{now:%Y-%m-%d %H:%M}", "start": f"{g['start']:%Y-%m-%d %H:%M}", "game": g["game"], "player": n,
+                 "line": q["point"], "over": q["over"], "under": q["under"]} for n, v in offers.items() for q in v]
+        if rows:
+            append(PRICES, rows, ["ts", "start", "game", "player", "line", "over", "under"])
+        seen, new = check(g, lines, offers, now, pp) if lines else (0, [])
+        log(f"{g['game']} {g['start']:%H:%M}: betano {len(offers)} players, lines {'in' if lines else 'not out'}, "
+            f"{seen} compared, {len(new)} new picks")
+    return games
+
+
+def main():
+    DIR.mkdir(exist_ok=True)
+    now = datetime.now(PRAGUE)
+    if "--report" in sys.argv:
+        for p in settle(update_results(now)):
+            print(f"{p['start']} {p['game']} {p['player']:26s} {p['slot']} {p['side']:5s} @{float(p['price']):5.2f} {p['book']:6s} "
+                  f"EV {float(p['ev']):+.0%} close {p['close_price'] or '-'} {p['status']} {p['pts']}")
+        return
+    if now > END:
+        return
+    import socket
+    lock = socket.socket()
+    try:  # one reader at a time (started on a schedule and at logon)
+        lock.bind(("127.0.0.1", 47615))
+    except OSError:
+        return
+    bt, lines, last_day = Betano(log=log), {}, now.date()
+    pp = {}
+    settled_at = None
+    while datetime.now(PRAGUE) < END:
+        now = datetime.now(PRAGUE)
+        if now.date() != last_day:  # a new day: a blocked reader may try again
+            bt, last_day = Betano(log=log), now.date()
+        if settled_at is None or now - settled_at > timedelta(hours=3):
+            try:
+                res = update_results(now)
+                settle(res)
+                pp = defaultdict(int)
+                for r in res.values():
+                    for k, v in r["pp"].items():
+                        pp[k] += v
+                settled_at = now
+            except Exception as e:
+                log(f"results failed: {e!r}")
+        games = []
+        try:
+            games = one_round(bt, now, pp, lines)
+        except Blocked:
+            pass
+        except Exception as e:
+            log(f"round failed: {e!r}")
+        if "--once" in sys.argv:
+            return
+        soon = min((g["start"] for g in games if g["start"] > now), default=None)
+        time.sleep(900 if soon and soon - now < timedelta(hours=3) else 3600 if games or not bt.blocked else 7200)
+
+
+if __name__ == "__main__":
+    main()
