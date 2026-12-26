@@ -17,7 +17,7 @@ Only this season counts; until the end of October last season is added, because 
             these are kept apart and not counted in the rates.
 The chance for the next game is the team's record under its CURRENT coach, pulled towards the league's average
 (PRIOR situations' worth of it), because a coach has only a handful of such games.
-clock() answers a second question: three down with 5, 4 or 3 minutes left, will they pull AND somebody score after?
+clock() answers a second question: three down with 5, 4 or 3 minutes left, will they pull, and does somebody score after?
 """
 import json
 from collections import Counter, defaultdict
@@ -133,7 +133,7 @@ def clock(g, side, left):
 
 
 def clocks(games):
-    """({league or 'all': {left: counts}}, chance(league, coach, left) of a pull with a goal after it)."""
+    """({league or 'all': {left: counts}}, chance(league, coach, left) of a pull from then on)."""
     seen = [(g["league"], g["coach"][s], left, r) for g in games if g["season"] in in_use() for s in "ha"
             for left in CLOCK if (r := clock(g, s, left))]
     table = defaultdict(lambda: {left: Counter() for left in CLOCK})
@@ -148,11 +148,10 @@ def clocks(games):
 
     def chance(lg, c, left):
         a, b, his = table["all"][left], table[lg][left], coach[c, left] if c else Counter()
-        if not a["pulled"]:
+        if not a["n"]:
             return None
         league = (b["pulled"] + 3 * a["pulled"] / a["n"]) / (b["n"] + 3)
-        # how often a goal follows is taken from all leagues together: there are only a few pulls per league
-        return (his["pulled"] + CLOCK_PRIOR * league) / (his["n"] + CLOCK_PRIOR) * a["goal"] / a["pulled"]
+        return (his["pulled"] + CLOCK_PRIOR * league) / (his["n"] + CLOCK_PRIOR)
     return dict(table), chance
 
 
@@ -233,7 +232,7 @@ def teams(games, rows):
                     "gf": sum(r["en_for"] for r in his if r["pulled"]),
                     "ga": sum(r["en_against"] for r in his if r["pulled"]),
                     "chance": (k + PRIOR * base) / (n + PRIOR),
-                    **{f"goal{left}": chance(lg, c, left) for left in CLOCK}})
+                    **{f"pull{left}": chance(lg, c, left) for left in CLOCK}})
     return sorted(out, key=lambda r: (r["league"], -r["chance"], r["team"]))
 
 
@@ -274,9 +273,9 @@ CREATE TABLE IF NOT EXISTS hockey.pull_team ( -- one row per team: its coach now
     n int, k int, n_here int, k_here int, n_team int, k_team int, pp int, median_at int, gf int, ga int,
     chance numeric, games int, updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (league, team)
 );
--- a team three down with 5, 4, 3 minutes left: chance that it pulls and somebody scores after that
-ALTER TABLE hockey.pull_team ADD COLUMN IF NOT EXISTS goal5 numeric, ADD COLUMN IF NOT EXISTS goal4 numeric,
-    ADD COLUMN IF NOT EXISTS goal3 numeric;
+-- a team three down with 5, 4, 3 minutes left: chance that it pulls from then on
+ALTER TABLE hockey.pull_team ADD COLUMN IF NOT EXISTS pull5 numeric, ADD COLUMN IF NOT EXISTS pull4 numeric,
+    ADD COLUMN IF NOT EXISTS pull3 numeric;
 CREATE TABLE IF NOT EXISTS hockey.pull_clock ( -- the counts behind it, league 'all' = together
     league text NOT NULL, minutes int NOT NULL, n int NOT NULL, pulled int NOT NULL, goal int NOT NULL,
     own int NOT NULL, opp int NOT NULL, any_goal int NOT NULL, PRIMARY KEY (league, minutes)
@@ -288,7 +287,7 @@ CREATE TABLE IF NOT EXISTS hockey.pull_game ( -- fixtures for the "today" list, 
 """
 COLS = ("key league season day team opp home coach late pulled approx at how times empty first first_at en_for "
         "en_against gf ga score_for score_against down").split()
-TCOLS = "league team coach since prev n k n_here k_here n_team k_team pp median_at gf ga chance games goal5 goal4 goal3".split()
+TCOLS = "league team coach since prev n k n_here k_here n_team k_team pp median_at gf ga chance games pull5 pull4 pull3".split()
 
 
 def push(games, rows, log=print, fixtures=None):
