@@ -8,7 +8,7 @@ faceoff. A player whose line does not fit his price (or who changed line) may be
   for the market when no book has both sides, less its usual margin (1.08, measured 26 Dec on 122 players).
   If Betano is off, the games come from the hockey.com schedule. Prices read by hand at Chance / SazkaBet (data/u20/<day>/prices_HHMM.json) are used
   too while they are less than 3 h old.
-- Lines: three sources, see nhlmodel/u20lines.py. Every pick says how sure they are (official / agreed /
+- Lines: four sources, see nhlmodel/u20lines.py. Every pick says how sure they are (official / agreed /
   single); where two projections disagree about a player there is no pick on him.
 - Power play: units reported in the press, typed by hand into data/u20/pp_units.json
   ({"USA": {"PP1": [...], "PP2": [...]}}), otherwise players with a power-play point here (2+ = like the
@@ -198,6 +198,13 @@ def gather(g, state, now, full):
                 state["official"][key] = x
         except Exception as e:
             log(f"hokej.cz failed: {e!r}")
+    if "SWE" in teams and g["start"] - now < timedelta(hours=4):
+        try:  # each team has its own article, one may come an hour before the other
+            state["vm"].setdefault(key, {}).update(u20lines.vm(get, g["start"], teams))
+        except Exception as e:
+            log(f"vmhockey.se failed: {e!r}")
+    for t, x in state["vm"].get(key, {}).items():
+        out[t].append(("vmhockey.se", True, x))
     for t, x in state["official"].get(key, {}).items():
         if t in out:
             out[t].append(("hokej.cz", True, x))
@@ -547,7 +554,7 @@ def scheduled(now):
 
 
 def new_state():
-    return {"full": datetime(2026, 1, 1, tzinfo=PRAGUE), "itr": {}, "flo": {}, "official": {}, "results": {}, "bare": {}}
+    return {"full": datetime(2026, 1, 1, tzinfo=PRAGUE), "itr": {}, "flo": {}, "official": {}, "vm": {}, "results": {}, "bare": {}}
 
 
 def one_round(bt, now, pp, state, fo):
