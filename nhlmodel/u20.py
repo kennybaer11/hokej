@@ -8,14 +8,21 @@ faceoff. A player whose line does not fit his price (or who changed line) may be
   for the market when no book has both sides, less its usual margin (1.08, measured 26 Dec on 122 players).
   If Betano is off, the games come from the hockey.com schedule. Prices read by hand at Chance / SazkaBet (data/u20/<day>/prices_HHMM.json) are used
   too while they are less than 3 h old.
-- Lines: the "Projected Lines" previews on insidetherink.com. They are a writer's projection, not official.
+- Lines: three sources, see nhlmodel/u20lines.py. Every pick says how sure they are (official / agreed /
+  single); where two projections disagree about a player there is no pick on him.
+- Power play: units reported in the press, typed by hand into data/u20/pp_units.json
+  ({"USA": {"PP1": [...], "PP2": [...]}}), otherwise players with a power-play point here (2+ = like the
+  first unit, 1 = like the second). About a quarter of all points are scored on the power play.
+- Flags (flags.csv): a forward of the two top lines or the first power play priced far below his mates
+  (his market mu under 70% of theirs, 50% for first-unit players from lower lines). Not picks; settled
+  the same way at '1+ point', to see whether the bookmakers miss such roles.
 - Rule (fixed before the first result, 26 Dec 2026):
     market mu = -ln(1 - no-vig chance of 1+ point), averaged over the books
-    role mu   = the team's total market mu x the share of his line (SHARE, from 406 Extraliga team-games)
+    role mu   = the team's total market mu x the share of his line (SHARE, from 406 Extraliga team-games) and power play
     fair mu   = market mu^0.7 x role mu^0.3;  a pick when EV at the best price >= 3%,
     at most the 2 best per team, and no '1+ point' above 5.00 (long shots carry most of the margin, so
     their no-vig chance is too high)
-  No 'no point' pick on a defenceman, 4th-line or extra forward who has a power-play point in an earlier game here
+  No 'no point' pick on a first-unit power-play man, nor on a defenceman, 4th-line or extra forward who has a power-play point in an earlier game here
   (warm-ups included): such players are power-play specialists and their line says little.
 - Results: hockey.com box scores (overtime counts, shootout does not; not in the game lineup = void).
 Nothing goes to Telegram or betken. The weights are a guess and the sample will be small.
@@ -37,12 +44,14 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .api import DATA
+from . import u20lines
 from .books import Betano, Blocked, Fortuna, parse_betano_json
 
 PRAGUE = ZoneInfo("Europe/Prague")
 DIR = DATA / "u20"
 PRICES, LINES, PICKS, RESULTS = (DIR / f"{n}.csv" for n in ("prices", "lines", "picks", "results"))
-PRICES_F = DIR / "prices_fortuna.csv"
+PRICES_F, SOURCES, FLAGS = DIR / "prices_fortuna.csv", DIR / "sources.csv", DIR / "flags.csv"
+PP_UNITS = DIR / "pp_units.json"
 FORTUNA_EVERY, ONE_SIDED_MARGIN = timedelta(hours=1), 1.08
 GAMES, LOG = DIR / "games.json", DIR / "u20.log"
 LEAGUE = "/api/sport/ledni-hokej/mezinarodni/mistrovstvi-sveta-u20/181818/"
@@ -52,13 +61,16 @@ SITE = "https://www.hockey.com/world-juniors/2027"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36"
 MIN_EV, ROLE_WEIGHT, MIN_PRICED, MAX_OVER, MAX_PER_TEAM = 0.03, 0.3, 8, 5.0, 2
 SHARE = {"F1": .086, "F2": .082, "F3": .052, "F4": .029, "F5": .020, "D1": .048, "D2": .037, "D3": .037, "D4": .015}
+# the same split into even strength and power play (a guess, 26 Dec 2026): 75% / 25% of the points
+EVEN = {"F1": .080, "F2": .075, "F3": .058, "F4": .040, "F5": .020, "D1": .040, "D2": .037, "D3": .032, "D4": .015}
+PP_PART, PP_SHARE = .25, {"PP1": .14, "PP2": .06}
 TEAMS = {"CZE": ("cesko", "Czechia"), "NOR": ("norsko", "Norway"), "SWE": ("svedsko", "Sweden"),
          "FIN": ("finsko", "Finland"), "CAN": ("kanada", "Canada"), "SUI": ("svycarsko", "Switzerland"),
          "USA": ("usa", "United States"), "GER": ("nemecko", "Germany"), "SVK": ("slovensko", "Slovakia"),
          "LAT": ("lotyssko", "Latvia")}
 ENGLISH = {**{v[1].lower(): k for k, v in TEAMS.items()}, "usa": "USA", "czech republic": "CZE", "united state": "USA"}
 PICK_FIELDS = ["logged_at", "start", "game", "team", "player", "slot", "prev_slot", "side", "book", "price",
-               "p_est", "p_market", "ev", "role_mu", "market_mu", "pp_points"]
+               "p_est", "p_market", "ev", "role_mu", "market_mu", "pp_points", "lines", "pp_unit"]
 END = datetime(2027, 1, 7, tzinfo=PRAGUE)
 
 
@@ -76,6 +88,12 @@ def get(url):
 
 def append(path, rows, fields):
     new = not path.exists()
+    old = [] if new else read(path)
+    if old and list(old[0]) != fields:  # columns were added since the file was started
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fields, extrasaction="ignore", restval="")
+            w.writeheader()
+            w.writerows(old)
     with open(path, "a", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fields)
         if new:
@@ -163,19 +181,51 @@ def previews():
     return out
 
 
-def save_lines(day, game, lines, now):
-    old = {(r["day"], r["game"], r["team"], r["player"]): r["slot"] for r in read(LINES)}
-    rows = [{"ts": f"{now:%Y-%m-%d %H:%M}", "day": day, "game": game, "team": t, "player": p, "slot": s}
-            for t, x in lines.items() for p, s in x.items() if old.get((day, game, t, p)) != s]
+def gather(g, state, now, full):
+    """All line sources for one game: {team: [(source, official, {player: slot})]}. Keeps what it has if a site fails."""
+    teams = g["game"].split("-")
+    itr = state["itr"].get((g["day"], frozenset(teams)), {})
+    out = {t: [("insidetherink", False, itr[t])] if t in itr else [] for t in teams}
+    for x in state.get("flo_articles", []):
+        if x[0] in out and set(x[:2]) == set(teams) and timedelta(0) < g["start"] - x[2] < timedelta(hours=36):
+            out[x[0]].append(("flohockey", False, x[3]))
+    key = (g["game"], g["start"])
+    if "CZE" in teams and g["start"] - now < timedelta(hours=2):
+        pools = [n for r in state["results"].values() if set(r["teams"]) & set(teams) for n in r["lineup"]], [n for x in itr.values() for n in x]
+        try:
+            x = u20lines.hokej(get, g["start"], pools, tokens)
+            if x:
+                state["official"][key] = x
+        except Exception as e:
+            log(f"hokej.cz failed: {e!r}")
+    for t, x in state["official"].get(key, {}).items():
+        if t in out:
+            out[t].append(("hokej.cz", True, x))
+    return out
+
+
+def save_lines(day, game, sources, merged, now):
+    """sources.csv: each source as read. lines.csv: the line-up used (OUT = no longer in it)."""
+    ts = f"{now:%Y-%m-%d %H:%M}"
+    old = {(r["day"], r["team"], r["source"], r["player"]): r["slot"] for r in read(SOURCES)}
+    rows = [{"ts": ts, "day": day, "game": game, "team": t, "source": n, "official": int(o), "player": p, "slot": s}
+            for t, v in sources.items() for n, o, x in v for p, s in x.items() if old.get((day, t, n, p)) != s]
     if rows:
-        append(LINES, rows, ["ts", "day", "game", "team", "player", "slot"])
-        log(f"{game}: projected lines saved ({len(rows)} players new or moved)")
+        append(SOURCES, rows, ["ts", "day", "game", "team", "source", "official", "player", "slot"])
+        log(f"{game}: lines from " + ", ".join(sorted({f"{r['source']} ({r['team']})" for r in rows})))
+    for t, x in merged.items():
+        old = {r["player"]: r["slot"] for r in read(LINES) if r["day"] == day and r["team"] == t}
+        new = {p: v[0] for p, v in x.items()}
+        new.update({p: "OUT" for p in old if p not in new})
+        rows = [{"ts": ts, "day": day, "game": game, "team": t, "player": p, "slot": s} for p, s in new.items() if old.get(p) != s]
+        if x and rows:
+            append(LINES, rows, ["ts", "day", "game", "team", "player", "slot"])
 
 
 def previous_slots(team, day):
     rows = [r for r in read(LINES) if r["team"] == team and r["day"] < day]
     last = max((r["day"] for r in rows), default=None)
-    return {r["player"]: r["slot"] for r in rows if r["day"] == last}
+    return {p: s for p, s in {r["player"]: r["slot"] for r in rows if r["day"] == last}.items() if s != "OUT"}
 
 
 # ---------------- games and results (hockey.com) ----------------
@@ -320,8 +370,33 @@ def manual(game, now):
     return out
 
 
-def evaluate(lines, prices, prev, pp):
-    """One team. prices = {player: {book: [over, under]}}; returns a row per player and side with a price."""
+def pp_role(who, pp, units):
+    """(unit, share of the team's power-play points) - reported unit first, else what the box scores say."""
+    for u in ("PP1", "PP2"):
+        if match(who, units.get(u, [])):
+            return u, PP_SHARE[u]
+    n = pp.get(match(who, list(pp)), 0)
+    if n and not units:
+        return ("PP1?", PP_SHARE["PP1"]) if n >= 2 else ("PP2?", PP_SHARE["PP2"])
+    return "", None
+
+
+def role_share(slot, base, unit, units):
+    """Share of the team's points. base = SHARE of his line (averaged when sources differ)."""
+    name, part = unit
+    if part is None:
+        return (1 - PP_PART) * EVEN[slot] if units else base  # his team's units are known and he is in neither
+    x = (1 - PP_PART) * EVEN[slot] + PP_PART * part
+    return x if units else max(x, base)
+
+
+def evaluate(merged, prices, prev, pp, units=None):
+    """One team. merged = {player: (slot, tag, share)}, prices = {player: {book: [over, under]}};
+    returns a row per player and side with a price."""
+    units = units or {}
+    lines = {p: v[0] for p, v in merged.items()}
+    unit = {p: pp_role(p, pp, units) for p in lines}
+    share = {p: role_share(v[0], v[2], unit[p], units) for p, v in merged.items()}
     got = {}
     for name, books in prices.items():
         who = match(name, list(lines))
@@ -337,11 +412,11 @@ def evaluate(lines, prices, prev, pp):
             mu[who] = -math.log(1 - statistics.mean(p))
     if len(mu) < MIN_PRICED:
         return []
-    total = sum(mu.values()) / sum(SHARE[lines[w]] for w in mu)
+    total = sum(mu.values()) / sum(share[w] for w in mu)
     rows = []
     for who, m in mu.items():
         slot = lines[who]
-        role = total * SHARE[slot]
+        role = total * share[who]
         p1 = 1 - math.exp(-(m ** (1 - ROLE_WEIGHT)) * role ** ROLE_WEIGHT)
         pw = match(who, list(prev)) if prev else None
         ppn = pp.get(match(who, list(pp)), 0)
@@ -351,17 +426,38 @@ def evaluate(lines, prices, prev, pp):
                 price, book = max(q)
                 rows.append({"player": who, "slot": slot, "prev_slot": prev.get(pw, "") if pw else "", "side": side,
                              "book": book, "price": price, "p_est": round(p, 4), "p_market": round(pm, 4),
-                             "ev": round(p * price - 1, 4), "role_mu": round(role, 3), "market_mu": round(m, 3), "pp_points": ppn})
+                             "ev": round(p * price - 1, 4), "role_mu": round(role, 3), "market_mu": round(m, 3), "pp_points": ppn,
+                             "lines": merged[who][1], "pp_unit": unit[who][0]})
     return rows
 
 
+def outliers(rows):
+    """'1+ point' rows of top-role forwards whose price is far longer than their mates' (see Flags above)."""
+    over = {r["player"]: r for r in rows if r["side"] == "over" and r["lines"] != "disputed"}
+    out = []
+    for r in over.values():
+        if r["slot"] in ("F1", "F2"):
+            mates, limit = [x for x in over.values() if x["slot"] == r["slot"] and x is not r], .7
+            enough = 2
+        elif r["pp_unit"] == "PP1" and r["slot"][0] == "F":
+            mates, limit = [x for x in over.values() if x["pp_unit"] == "PP1" and x is not r], .5
+            enough = 3
+        else:
+            continue
+        if len(mates) >= enough and r["market_mu"] < limit * statistics.mean(x["market_mu"] for x in mates):
+            out.append(r)
+    return out
+
+
 def is_pick(r):
+    if r["lines"] == "disputed" or r["side"] == "under" and r["pp_unit"] in ("PP1", "PP1?"):
+        return False
     if r["side"] == "under" and r["slot"] not in ("F1", "F2", "F3") and r["pp_points"]:
         return False
     return r["ev"] >= MIN_EV and (r["side"] == "under" or r["price"] <= MAX_OVER)
 
 
-def check(g, lines, offers, now, pp, fortuna=None):
+def check(g, lines, offers, now, pp, fortuna=None, state=None):
     """Log new picks for one game (once per game, player and side)."""
     picked = read(PICKS)
     done = {(p["start"], p["team"], p["player"], p["side"]) for p in picked}
@@ -371,8 +467,22 @@ def check(g, lines, offers, now, pp, fortuna=None):
     for n, over in (fortuna or {}).items():
         prices.setdefault(match(n, list(prices)) or n, {})["fortuna"] = [over, None]
     start, new, seen = f"{g['start']:%Y-%m-%d %H:%M}", [], 0
+    units = json.loads(PP_UNITS.read_text(encoding="utf-8")) if PP_UNITS.exists() else {}
+    flagged = {(p["start"], p["team"], p["player"]) for p in read(FLAGS)}
     for team, slots in lines.items():
-        rows = evaluate(slots, prices, previous_slots(team, g["day"]), pp)
+        u = {k: v for k, v in units.get(team, {}).items() if k in ("PP1", "PP2")}
+        rows = evaluate(slots, prices, previous_slots(team, g["day"]), pp, u)
+        for r in outliers(rows):
+            if (start, team, r["player"]) not in flagged:
+                append(FLAGS, [{"logged_at": f"{now:%Y-%m-%d %H:%M}", "start": start, "game": g["game"], "team": team, **r}], PICK_FIELDS)
+                log(f"U20 FLAG {g['game']} {r['player']} ({team} {r['slot']} {r['pp_unit']}, lines {r['lines']}): "
+                    f"1+ point @ {r['price']} {r['book']} is long for his linemates, EV by the rule {r['ev']:+.0%}")
+        if state is not None and prices:
+            bare = sorted(p for p, v in slots.items() if (v[0] in ("F1", "F2") or match(p, u.get("PP1", []))) and v[1] != "disputed"
+                          and not match(p, list(prices)))
+            if bare != state["bare"].get((start, team), []):
+                state["bare"][(start, team)] = bare
+                log(f"{g['game']} {team}: top role but no price anywhere: {', '.join(bare) or 'nobody any more'}")
         seen += len({r["player"] for r in rows})
         room = MAX_PER_TEAM - sum(p["start"] == start and p["team"] == team for p in picked)
         fresh = [r for r in sorted(rows, key=lambda r: -r["ev"]) if is_pick(r) and (start, team, r["player"], r["side"]) not in done]
@@ -381,14 +491,14 @@ def check(g, lines, offers, now, pp, fortuna=None):
     if new:
         append(PICKS, new, PICK_FIELDS)
     for r in new:
-        log(f"U20 PAPER PICK {g['game']} {r['player']} ({r['team']} {r['prev_slot'] + '->' if r['prev_slot'] else ''}{r['slot']}) "
-            f"{'1+ point' if r['side'] == 'over' else 'no point'} @ {r['price']} {r['book']}, est {r['p_est']:.0%}, EV {r['ev']:+.0%}")
+        log(f"U20 PAPER PICK {g['game']} {r['player']} ({r['team']} {r['prev_slot'] + '->' if r['prev_slot'] else ''}{r['slot']} "
+            f"{r['pp_unit']}, lines {r['lines']}) {'1+ point' if r['side'] == 'over' else 'no point'} @ {r['price']} {r['book']}, est {r['p_est']:.0%}, EV {r['ev']:+.0%}")
     return seen, new
 
 
 # ---------------- settle ----------------
-def settle(results, quiet=False):
-    picks, prices, out = read(PICKS), read(PRICES), []
+def settle(results, quiet=False, path=None):
+    picks, prices, out = read(path or PICKS), read(PRICES), []
     for p in picks:
         res = next((r for r in results.values() if r["final"] and set(r["teams"]) == set(p["game"].split("-"))
                     and abs(datetime.fromisoformat(r["start"]) - datetime.strptime(p["start"], "%Y-%m-%d %H:%M").replace(tzinfo=PRAGUE)) < timedelta(hours=12)), None)
@@ -409,15 +519,18 @@ def settle(results, quiet=False):
             p.update(close_price=c, clv=round(float(p["price"]) / c - 1, 4))
         out.append(p)
     if out:
-        with open(RESULTS, "w", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, PICK_FIELDS + ["status", "pts", "profit", "close_price", "clv"])
+        with open(path.with_name("flags_results.csv") if path else RESULTS, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, PICK_FIELDS + ["status", "pts", "profit", "close_price", "clv"], restval="", extrasaction="ignore")
             w.writeheader()
             w.writerows(out)
     if not quiet:
         for side in ("over", "under"):
-            d = [p for p in out if p["side"] == side and p["status"] in ("win", "loss")]
-            log(f"U20 paper {side}: {sum(p['side'] == side for p in out)} picks, {len(d)} settled, "
-                f"{sum(p['status'] == 'win' for p in d)} won, {sum(p['profit'] for p in d):+.2f}u")
+            for tag in ("official", "agreed", "single"):
+                x = [p for p in out if p["side"] == side and (p.get("lines") or "single") == tag]
+                d = [p for p in x if p["status"] in ("win", "loss")]
+                if x:
+                    log(f"U20 {'flags' if path else 'paper'} {side}, lines {tag}: {len(x)} logged, {len(d)} settled, "
+                        f"{sum(p['status'] == 'win' for p in d)} won, {sum(p['profit'] for p in d):+.2f}u")
     return out
 
 
@@ -433,18 +546,34 @@ def scheduled(now):
     return sorted(out, key=lambda g: g["start"])
 
 
-def one_round(bt, now, pp, lines_cache, fo):
-    """Read lines and prices once. Returns the games still to come within a day."""
+def new_state():
+    return {"full": datetime(2026, 1, 1, tzinfo=PRAGUE), "itr": {}, "flo": {}, "official": {}, "results": {}, "bare": {}}
+
+
+def one_round(bt, now, pp, state, fo):
+    """Read lines and prices once. Returns the games still to come within a day. Between the quarter-hour
+    rounds only games starting within 80 minutes are read (official lines come about 45 min before)."""
     try:
-        lines_cache.update(previews())
+        full = now - state["full"] >= timedelta(minutes=14)
+        if full:
+            state["full"] = now
+            state["itr"].update(previews())
     except Exception as e:
         log(f"previews failed: {e}")
+    if full:
+        try:
+            state["flo_articles"] = u20lines.flo(get, ENGLISH, state["flo"], log)
+        except Exception as e:
+            log(f"flohockey failed: {e!r}")
     try:
         games = [g for g in betano_games(bt) if now < g["start"] < now + timedelta(hours=24)]
     except Exception as e:
         if not isinstance(e, Blocked):
             log(f"betano league page failed: {e!r}")
         games = scheduled(now)
+    upcoming = games
+    if not full:
+        games = [g for g in games if g["start"] - now < timedelta(minutes=80)]
     offers = {}
     for g in games:
         try:
@@ -457,28 +586,32 @@ def one_round(bt, now, pp, lines_cache, fo):
                  "line": q["point"], "over": q["over"], "under": q["under"]} for n, v in offers[g["game"]].items() for q in v]
         if rows:
             append(PRICES, rows, ["ts", "start", "game", "player", "line", "over", "under"])
-    fortuna_round(fo, games)
+    if full:
+        fortuna_round(fo, games)
     now = datetime.now(PRAGUE)
     for g in games:
         if now >= g["start"]:
             continue
         # the previews carry the local date in Alberta
         g["day"] = f"{g['start'].astimezone(ZoneInfo('America/Edmonton')):%Y-%m-%d}"
-        lines = lines_cache.get((g["day"], frozenset(g["game"].split("-"))))
-        if lines:
-            save_lines(g["day"], g["game"], lines, now)
+        sources = gather(g, state, now, full)
+        lines = {t: u20lines.merge(v, SHARE, match) for t, v in sources.items()}
+        save_lines(g["day"], g["game"], sources, lines, now)
         fx = fo.get("offers", {}).get((g["game"], g["start"]), {})
-        seen, new = check(g, lines, offers[g["game"]], now, pp, fx) if lines else (0, [])
-        log(f"{g['game']} {g['start']:%H:%M}: betano {len(offers[g['game']])} players, fortuna {len(fx)}, lines {'in' if lines else 'not out'}, "
+        seen, new = check(g, lines, offers[g["game"]], now, pp, fx, state)
+        log(f"{g['game']} {g['start']:%H:%M}: betano {len(offers[g['game']])} players, fortuna {len(fx)}, lines "
+            + (", ".join(f"{t} {'official' if any(o for _, o, _ in v) else '+'.join(n for n, _, _ in v)}" for t, v in sources.items() if v) or "not out") + ", "
             f"{seen} compared, {len(new)} new picks")
-    return games
+    return upcoming
 
 
 def main():
     DIR.mkdir(exist_ok=True)
     now = datetime.now(PRAGUE)
     if "--report" in sys.argv:
-        for p in settle(update_results(now)):
+        res = update_results(now)
+        settle(res, path=FLAGS)
+        for p in settle(res):
             print(f"{p['start']} {p['game']} {p['player']:26s} {p['slot']} {p['side']:5s} @{float(p['price']):5.2f} {p['book']:6s} "
                   f"EV {float(p['ev']):+.0%} close {p['close_price'] or '-'} {p['status']} {p['pts']}")
         return
@@ -490,7 +623,8 @@ def main():
         lock.bind(("127.0.0.1", 47615))
     except OSError:
         return
-    bt, lines, last_day, fo = Betano(log=log), {}, now.date(), {}
+    bt, last_day, fo = Betano(log=log), now.date(), {}
+    state = new_state()
     pp = {}
     settled_at = None
     while datetime.now(PRAGUE) < END:
@@ -501,6 +635,8 @@ def main():
             try:
                 res = update_results(now)
                 settle(res)
+                settle(res, path=FLAGS)
+                state["results"] = res
                 pp = defaultdict(int)
                 for r in res.values():
                     for k, v in r["pp"].items():
@@ -510,7 +646,7 @@ def main():
                 log(f"results failed: {e!r}")
         games = []
         try:
-            games = one_round(bt, now, pp, lines, fo)
+            games = one_round(bt, now, pp, state, fo)
         except Blocked:
             pass
         except Exception as e:
@@ -518,6 +654,9 @@ def main():
         if "--once" in sys.argv:
             return
         soon = min((g["start"] for g in games if g["start"] > now), default=None)
+        if soon and soon - now < timedelta(minutes=80):
+            time.sleep(300)
+            continue
         time.sleep(900 if soon and soon - now < timedelta(hours=3) else 3600 if games or not bt.blocked else 7200)
 
 
