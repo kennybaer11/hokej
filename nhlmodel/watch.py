@@ -867,6 +867,9 @@ def forever(interval=120, min_ev=edges.MIN_EV, fortuna=True, betano=True, wake_h
         threading.Thread(target=clip_watch, kwargs={"min_ev": min_ev, "log": log, "quiet": True},
                          daemon=True, name="clipboard").start()
         log("Clipboard: copied Sazkabet / Chance / Betano / Fortuna markets are checked too")
+    if sync.ROLE == "laptop":  # goalie pulls in the European leagues, once a day
+        from . import pulls
+        pulls.start_daily(log)
     if sync.enable(log):
         sync.start_beating()  # tells the server's backup that this PC is watching
     while True:

@@ -1,0 +1,273 @@
+"""Do teams pull the goalie when they trail by three?   py -m nhlmodel pulls [--no-fetch] [--league se]
+
+Seven European top leagues, last season and this one (pullfeeds.py reads the reports, pullcoach.py the coaches).
+
+A SITUATION is a team trailing by exactly three in the last ten minutes (from 50:00) for at least MIN_DOWN
+seconds, or pulling its goalie at three down at any time in the third period. One per team and game.
+  pulled    the net was emptied while three down. Not counted: a delayed penalty (the goalie leaves for an extra
+            skater until the whistle: a short spell that ends with a penalty on the opponent).
+  how       pp   the opponent had more men in the box when the goalie left
+            ev   even strength, sh  shorthanded
+  after     every goal from the first pull to the final whistle, with the net empty or not; `first` says who
+            scored first after the pull, `en_for` / `en_against` count only while the net was empty
+  late      the deficit became three only by a goal into the empty net. The game is then usually given up, so
+            these are kept apart and not counted in the rates.
+The chance for the next game is the team's record under its CURRENT coach, pulled towards the league's average
+(PRIOR situations' worth of it), because a coach has only a handful of such games.
+"""
+import json
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+
+from . import config, pullcoach, pullfeeds
+
+FROM, MIN_DOWN, PRIOR, MAX_EMPTY = 3000, 60, 4, 480
+SEASONS = (2025, 2026)
+OUT = pullfeeds.ROOT / "situations.json"
+
+
+def _margin(goals, side, t):
+    """Goals the side trails by after everything up to second t."""
+    own = sum(1 for x, s in goals if x <= t and s == side)
+    return sum(1 for x, s in goals if x <= t) - 2 * own
+
+
+def _strength(pens, side, t):
+    opp = sum(1 for s, a, b in pens if s != side and a <= t < b)
+    own = sum(1 for s, a, b in pens if s == side and a <= t < b)
+    return "pp" if opp > own else "sh" if own > opp else "ev"
+
+
+def _delayed(g, side, a, b):
+    if b - a <= 12 and any(s == side and abs(t - b) <= 1 for t, s in g["goals"]):
+        return True  # they scored within seconds: the coming penalty was wiped out and is not in the report
+    return b - a <= 40 and any(s != side and abs(x - b) <= 2 for s, x, _ in g["pens"])
+
+
+def situations(g):
+    """The three-down situations of one game (at most one per team)."""
+    out = []
+    goals = [tuple(x) for x in g["goals"] if x[0] <= 3600]
+    for side in "ha":
+        other = "a" if side == "h" else "h"
+        nets = [(a, min(b, 3600)) for a, b in g["empty"][side] if a < 3600 and b > 2400]
+        # longer than MAX_EMPTY is a change of goalies with the new one's "in" missing (DEL, at an intermission)
+        nets = [n for n in nets if not _delayed(g, side, *n) and n[1] - n[0] <= MAX_EMPTY]
+        # when was it exactly three?
+        marks = [2400] + [t for t, _ in goals if 2400 < t < 3600] + [3600]
+        spans = [(a, b) for a, b in zip(marks, marks[1:]) if b > a and _margin(goals, side, a) == 3]
+        down = sum(max(0, b - max(a, FROM)) for a, b in spans)
+        pulls = []
+        for a, b in nets:
+            if _margin(goals, side, a) == 3:
+                pulls.append((a, b))
+                continue
+            # already out, a goal made it three, and he stayed out
+            for x, y in spans:
+                if a < x < b and min(b, y) - x >= 10:
+                    pulls.append((x, b))
+        if not pulls and down < MIN_DOWN:
+            continue
+        start = spans[0][0] if spans else None
+        by_net = lambda t: any(a < t <= b for a, b in nets)
+        # three down only through a goal into the empty net
+        late = all(any(t == a and s == other for t, s in goals) and by_net(a) for a, _ in spans)
+        r = {"league": g["league"], "season": g["season"], "date": g["date"], "game": g["id"],
+             "team": g["home" if side == "h" else "away"], "opp": g["away" if side == "h" else "home"],
+             "home": side == "h", "coach": g["coach"][side], "down_from": start, "down": down, "late": late,
+             "pulled": bool(pulls), "approx": g["approx"] and bool(pulls),
+             "score": [sum(s == side for _, s in goals), sum(s == other for _, s in goals)]}
+        if pulls:
+            a0 = pulls[0][0]
+            after = [(t, s) for t, s in goals if t > a0]
+            r.update(at=a0, how=_strength(g["pens"], side, a0), times=len(pulls),
+                     all_how=[_strength(g["pens"], side, a) for a, _ in pulls],
+                     empty=sum(b - a for a, b in nets if b > a0) - sum(max(0, a0 - a) for a, b in nets if a < a0 < b),
+                     first=(("for" if after[0][1] == side else "against") if after else None),
+                     first_at=after[0][0] if after else None,
+                     en_for=sum(s == side and by_net(t) for t, s in after),
+                     en_against=sum(s == other and by_net(t) for t, s in after),
+                     gf=sum(s == side for _, s in after), ga=sum(s == other for _, s in after))
+        out.append(r)
+    return out
+
+
+def load(leagues, fetch=True, log=print, reparse=False):
+    games = []
+    for lg in leagues:
+        for season in SEASONS:
+            f = pullfeeds.ROOT / f"{lg}_{season}.json"
+            try:
+                # a finished season is read once
+                if fetch and (season == SEASONS[-1] or not f.exists()) or reparse:
+                    pullfeeds.collect(lg, season, log, reparse and not fetch)
+            except Exception as e:  # one league's site being down must not stop the others
+                log(f"{lg} {season}: {e.__class__.__name__}: {str(e)[:150]}")
+            if f.exists():
+                games += json.loads(f.read_text(encoding="utf-8")).values()
+    return games
+
+
+def rate(rows):
+    n = len(rows)
+    k = sum(r["pulled"] for r in rows)
+    return n, k
+
+
+def teams(games, rows):
+    """One row per team of this season: current coach, his record and the one before him, next-time chance."""
+    latest, since, prev = {}, {}, {}
+    stood = Counter(((g["league"], g[t]), g["coach"][s]) for g in games for s, t in (("h", "home"), ("a", "away")))
+    for g in sorted(games, key=lambda g: (g["date"], g["id"])):
+        if g["season"] != SEASONS[-1]:
+            continue
+        for s, t in (("h", g["home"]), ("a", g["away"])):
+            k, c = (g["league"], t), g["coach"][s]
+            if c and c != latest.get(k):
+                latest[k], since[k] = c, g["date"]
+    # his first game with the club, last season included
+    for g in sorted(games, key=lambda g: g["date"], reverse=True):
+        for s, t in (("h", g["home"]), ("a", g["away"])):
+            k = (g["league"], t)
+            if k in latest and g["coach"][s] == latest[k]:
+                since[k] = min(since[k], g["date"])
+    for g in sorted(games, key=lambda g: g["date"]):  # who was there before him (maybe last season)
+        for s, t in (("h", g["home"]), ("a", g["away"])):
+            k = (g["league"], t)
+            c = g["coach"][s]
+            if k in latest and g["date"] < since[k] and c and c != latest[k] and (stood[k, c] >= 4 or k not in prev):
+                prev[k] = c  # not somebody who stood in for a night or two
+    # the coach may have changed since the last game
+    for lg in pullcoach.SEED:
+        for t, h in pullcoach.history(lg).items():
+            k = (lg, t)
+            c = pullcoach.on_day(h, f"{datetime.now():%Y-%m-%d}")
+            if k in latest and c and c != latest[k]:
+                prev[k], latest[k] = latest[k], c
+                since[k] = next(d for d, x in reversed(h) if x == c)
+    clean = [r for r in rows if not r["late"]]
+    lg_rate = {}
+    for lg in {r["league"] for r in clean}:
+        n, k = rate([r for r in clean if r["league"] == lg])
+        lg_rate[lg] = k / n
+    out = []
+    for (lg, t), c in latest.items():
+        mine = [r for r in clean if r["league"] == lg and r["team"] == t]
+        his = [r for r in clean if r["coach"] == c]  # with other clubs too
+        here = [r for r in mine if r["coach"] == c]
+        n, k = rate(his)
+        base = lg_rate.get(lg, 0)
+        ats = sorted(r["at"] for r in his if r["pulled"])
+        out.append({"league": lg, "team": t, "coach": c, "since": since[lg, t], "prev": prev.get((lg, t)),
+                    "n": n, "k": k, "n_here": len(here), "k_here": rate(here)[1],
+                    "n_team": len(mine), "k_team": rate(mine)[1],
+                    "pp": sum(r["pulled"] and r["how"] == "pp" for r in his),
+                    "median_at": ats[len(ats) // 2] if ats else None,
+                    "gf": sum(r["en_for"] for r in his if r["pulled"]),
+                    "ga": sum(r["en_against"] for r in his if r["pulled"]),
+                    "chance": (k + PRIOR * base) / (n + PRIOR)})
+    return sorted(out, key=lambda r: (r["league"], -r["chance"], r["team"]))
+
+
+mmss = lambda t: "-" if t is None else "%d:%02d" % divmod(int(t), 60)
+
+
+def report(games, rows, log=print):
+    clean = [r for r in rows if not r["late"]]
+    log(f"\n{len(games)} games; {len(clean)} times a team trailed by three late on"
+        f" (+ {len(rows) - len(clean)} only after an empty-net goal, not counted)\n")
+    log(f"{'league':16} {'trailed':>7} {'pulled':>7} {'rate':>5} {'on PP':>6} {'even':>5} {'median':>7} "
+        f"{'earliest':>8} {'scored 1st':>10} {'conceded 1st':>12} {'neither':>8}")
+    for lg in list(pullfeeds.LEAGUES) + [None]:
+        x = [r for r in clean if lg in (None, r["league"])]
+        p = [r for r in x if r["pulled"]]
+        if not x:
+            continue
+        ats = sorted(r["at"] for r in p)
+        log(f"{pullfeeds.LEAGUES[lg][0] if lg else 'all':16} {len(x):7} {len(p):7} {len(p) / len(x):5.0%} "
+            f"{sum(r['how'] == 'pp' for r in p):6} {sum(r['how'] == 'ev' for r in p):5} "
+            f"{mmss(ats[len(ats) // 2] if ats else None):>7} {mmss(ats[0] if ats else None):>8} "
+            f"{sum(r['first'] == 'for' for r in p):10} {sum(r['first'] == 'against' for r in p):12} "
+            f"{sum(r['first'] is None for r in p):8}")
+
+
+SCHEMA = """
+CREATE SCHEMA IF NOT EXISTS hockey;
+CREATE TABLE IF NOT EXISTS hockey.pull (      -- a team trailing by three late in a game, see nhlmodel/pulls.py
+    key text PRIMARY KEY, league text NOT NULL, season int NOT NULL, day date NOT NULL,
+    team text NOT NULL, opp text NOT NULL, home boolean NOT NULL, coach text,
+    late boolean NOT NULL, pulled boolean NOT NULL, approx boolean NOT NULL,
+    at int, how text, times int, empty int, first text, first_at int, en_for int, en_against int,
+    gf int, ga int, score_for int NOT NULL, score_against int NOT NULL, down int NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hockey.pull_team ( -- one row per team: its coach now and the chance next time
+    league text NOT NULL, team text NOT NULL, coach text, since date, prev text,
+    n int, k int, n_here int, k_here int, n_team int, k_team int, pp int, median_at int, gf int, ga int,
+    chance numeric, games int, updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (league, team)
+);
+"""
+COLS = ("key league season day team opp home coach late pulled approx at how times empty first first_at en_for "
+        "en_against gf ga score_for score_against down").split()
+TCOLS = "league team coach since prev n k n_here k_here n_team k_team pp median_at gf ga chance games".split()
+
+
+def push(games, rows, log=print):
+    """Replace both tables in betken.cz's database in one transaction."""
+    url = config.get("DATABASE_URL")
+    if not url:
+        return log("pulls: DATABASE_URL not found - not published")
+    import psycopg
+    n = defaultdict(int)
+    for g in games:
+        n[g["league"]] += 1
+    a = [[{**r, "key": f"{r['league']}|{r['game']}|{r['team']}", "day": r["date"], "score_for": r["score"][0],
+           "score_against": r["score"][1]}.get(c) for c in COLS] for r in rows]
+    b = [[{**t, "games": n[t["league"]]}.get(c) for c in TCOLS] for t in teams(games, rows)]
+    with psycopg.connect(url, connect_timeout=20) as conn, conn.cursor() as cur:
+        cur.execute(SCHEMA)
+        cur.execute("DELETE FROM hockey.pull")
+        cur.execute("DELETE FROM hockey.pull_team")
+        cur.executemany(f"INSERT INTO hockey.pull ({', '.join(COLS)}) VALUES ({', '.join(['%s'] * len(COLS))})", a)
+        cur.executemany(f"INSERT INTO hockey.pull_team ({', '.join(TCOLS)}) VALUES ({', '.join(['%s'] * len(TCOLS))})", b)
+    log(f"pulls: published {len(a)} situations, {len(b)} teams")
+
+
+def start_daily(log=print, every_h=20):
+    """In the watcher: read the new games once a day in a thread of its own, never disturbing the watch."""
+    import threading
+    import time
+
+    def loop():
+        time.sleep(300)  # the watch gets going first
+        while True:
+            try:
+                if not OUT.exists() or time.time() - OUT.stat().st_mtime > every_h * 3600:
+                    lines = []
+                    run(publish=True, log=lines.append)
+                    log(f"[{datetime.now():%H:%M}] goalie pulls: " + "; ".join(x for x in lines if x.startswith(("coach", "pulls:")))
+                        + (" - " + "; ".join(x for x in lines if "Error" in x) if any("Error" in x for x in lines) else ""))
+            except Exception as e:
+                log(f"goalie pulls: {e!r}")
+            time.sleep(3600)
+
+    threading.Thread(target=loop, daemon=True, name="pulls").start()
+
+
+def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
+    leagues = leagues or list(pullfeeds.LEAGUES)
+    pullfeeds.ROOT.mkdir(parents=True, exist_ok=True)
+    if fetch:
+        pullcoach.refresh(SEASONS[-1], log)
+    games = [g for g in load(leagues, fetch, log, reparse) if g["ok"]]
+    pullcoach.assign(games)
+    rows = sorted((r for g in games for r in situations(g)), key=lambda r: (r["date"], r["league"], r["team"]))
+    OUT.write_text(json.dumps({"updated": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%MZ}", "rows": rows,
+                               "teams": teams(games, rows)}, ensure_ascii=False, indent=0), encoding="utf-8")
+    report(games, rows, log)
+    if publish:
+        gone = [lg for lg in pullfeeds.LEAGUES if not any(g["league"] == lg for g in games)]
+        if gone:  # both tables are replaced whole
+            log(f"pulls: not published, no games of {', '.join(gone)}")
+        else:
+            push(games, rows, log)
+    return games, rows

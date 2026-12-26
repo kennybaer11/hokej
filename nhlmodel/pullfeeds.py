@@ -1,0 +1,533 @@
+"""Game reports of the European leagues for the goalie-pull study (pulls.py).
+
+Every league's report is turned into the same shape:
+  {id, league, season, date, home, away, coach: {h, a}, goals: [[second, side]],
+   empty: {h: [[from, to]], a: [...]}, pens: [[side, from, to]], end, approx, ok}
+Sides are 'h' and 'a', times are seconds of play. `ok` is False when the goals found do not add up to
+the final score (such a game is left out of the study). `approx` marks a pull whose minute is estimated.
+
+| League        | Source                                | Goalie out / in           | Coach          |
+| Liiga         | liiga.fi JSON                         | empty-net from / to       | pullcoach.py   |
+| DEL           | penny-del.org play-by-play            | "aus dem Tor" / "ins Tor" | pullcoach.py   |
+| National L.   | nationalleague.ch JSON                | out / in                  | in the report  |
+| ICE (Austria) | JSON behind ice.hockey's game centre  | off / on                  | in the report  |
+| SHL           | stats.swehockey.se                    | GK Out / GK In            | lineup page    |
+| Metal Ligaen  | JSON behind metalligaen.dk            | off / on                  | in the report  |
+| Extraliga     | hokej.cz box score + commentary       | goalie's ice time, see cz | in commentary  |
+"""
+import gzip
+import html
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from .api import DATA
+
+ROOT = DATA / "pulls"
+UA = "hokej-stats/1.0"
+PAUSE, WORKERS = 0.3, 2  # per league: two requests at a time, a pause after each
+S3 = "https://s3.dualstack.eu-west-1.amazonaws.com/"
+# season = the year it starts in
+SHL = {2025: ["18263", "19791"], 2026: ["20961"]}  # swehockey ids: regular season, play-offs
+DEL_MONTHS = ["september", "oktober", "november", "dezember", "januar", "februar", "maerz"]
+BERLIN = ZoneInfo("Europe/Berlin")
+
+
+def fetch(url):
+    """Body as text, or None when the page does not exist. Raises on anything else."""
+    for attempt in range(3):
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=30)
+            body = r.read().decode("utf-8-sig")
+            time.sleep(PAUSE)
+            return body
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code in (401, 403, 429) or attempt == 2:
+                raise  # a refusal is final: never retried, never worked around
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == 2:
+                raise
+        time.sleep(2 + 3 * attempt)
+
+
+def sec(mmss):
+    m, s = str(mmss).strip().split(":")
+    return int(m) * 60 + int(s)
+
+
+def text(s):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
+
+
+def name(s):
+    """'KOLLAR, Tomas' / 'Kollar, Tomas' -> 'Tomas Kollar'."""
+    s = re.sub(r"\s+", " ", s or "").strip(" ,")
+    if "," in s:
+        a, b = s.split(",", 1)
+        s = f"{b.strip()} {a.strip()}"
+    return s or None
+
+
+def stints(events, end):
+    """[(second, 'in' | 'out')] of one team's goalies -> [[from, to]] with an empty net."""
+    out, since = [], None
+    # at the same second a swap is off + on: the net is only empty when nobody comes in
+    for t, what in sorted(events, key=lambda e: (e[0], e[1] == "in")):
+        if what == "out":
+            # out twice in a row: the first was a change of goalies whose "in" was never written down
+            since = t if since is None or t - since > 120 else since
+        elif since is not None:
+            if t > since:
+                out.append([since, t])
+            since = None
+    if since is not None and since < end:
+        out.append([since, end])
+    return out
+
+
+def penalties(raw, goals):
+    """[(side, second, minutes, player)] without end times -> [[side, from, to]].
+    2 and 5 minute penalties only (10 and 20 leave the team at full strength). Two at once on the same
+    player run one after the other; a power-play goal ends the oldest minor of the shorthanded team."""
+    out, last = [], {}
+    for side, t, mins, player in sorted(raw, key=lambda p: p[1]):
+        parts = {2: [120], 4: [120, 120], 5: [300], 7: [120, 300]}.get(mins)
+        for d in parts or []:
+            k = (side, player, t)
+            start = last.get(k, t) if player else t
+            out.append([side, start, start + d, d])
+            last[k] = start + d
+    for t, side in sorted(goals):
+        other = "a" if side == "h" else "h"
+        short = [p for p in out if p[0] == other and p[1] < t < p[2]]
+        own = [p for p in out if p[0] == side and p[1] < t < p[2]]
+        minors = sorted((p for p in short if p[3] == 120), key=lambda p: p[2])
+        if len(short) > len(own) and minors:
+            cut = minors[0][2] - t
+            for p in out:  # the second half of a double minor starts at once
+                if p[0] == other and p[1] == minors[0][2] and p is not minors[0]:
+                    p[1] -= cut
+                    p[2] -= cut
+            minors[0][2] = t
+    return [p[:3] for p in out]
+
+
+def game(g, goals, empty, pens, coach=(None, None), end=None, approx=False):
+    goals = sorted([t, s] for t, s in goals)
+    h, a = (sum(1 for _, s in goals if s == x) for x in "ha")
+    end = end or max([3600] + [t for t, _ in goals])
+    # a shoot-out win is one goal on the scoreboard only
+    ok = (h, a) == tuple(g["score"]) or (g.get("so") and h == a)
+    return {**{k: g[k] for k in ("id", "league", "season", "date", "home", "away")},
+            "coach": {"h": name(coach[0]), "a": name(coach[1])}, "goals": goals, "empty": empty,
+            "pens": pens, "end": end, "approx": approx, "ok": bool(ok)}
+
+
+# ---- Finland -------------------------------------------------------------------------------------
+def fi_list(season):
+    out = []
+    for t in ("runkosarja", "playoffs"):
+        for g in json.loads(fetch(f"https://liiga.fi/api/v2/games?tournament={t}&season={season + 1}") or "[]"):
+            if g["ended"]:
+                out.append({"id": f"{g['season']}-{t[:1]}-{g['id']}", "date": g["start"][:10],
+                            "home": g["homeTeam"]["teamName"], "away": g["awayTeam"]["teamName"],
+                            "score": [g["homeTeam"]["goals"], g["awayTeam"]["goals"]],
+                            "so": "SHOOT" in (g["finishedType"] or "") or "WINNING" in (g["finishedType"] or ""),
+                            "urls": [f"https://liiga.fi/api/v2/games/{g['season']}/{g['id']}"]})
+    return out
+
+
+def fi(g, raw):
+    j = json.loads(raw[0])["game"]
+    goals, empty, pens = [], {}, []
+    for s, k in (("h", "homeTeam"), ("a", "awayTeam")):
+        t = j[k]
+        # VL = the shoot-out winner; a type ending in 0 (RL0, VT0) is a penalty shot that missed
+        goals += [(e["gameTime"], s) for e in t["goalEvents"]
+                  if "VL" not in e["goalTypes"] and not any(x.endswith("0") for x in e["goalTypes"])]
+        empty[s] = [[e["beginTime"], e["endTime"] or j["gameTime"]] for e in t["goalKeeperEvents"]
+                    if e.get("emptyNet") and (e["endTime"] or j["gameTime"]) > e["beginTime"]]
+        pens += [[s, p["penaltyBegintime"], p["penaltyEndtime"]] for p in t["penaltyEvents"]
+                 if p["penaltyMinutes"] in (2, 4, 5) and p["penaltyEndtime"]]
+    return game(g, goals, empty, pens, end=j["gameTime"])
+
+
+# ---- Germany -------------------------------------------------------------------------------------
+def de_list(season):
+    base = f"https://www.penny-del.org/statistik/saison-{season}-{(season + 1) % 100}"
+    pages = [f"{base}/hauptrunde/spielplan/monat/{m}" for m in DEL_MONTHS] + [f"{base}/playoffs/spielplan"]
+    today, out = date.today(), {}
+    for i, u in enumerate(pages):
+        y, m = (season, 9 + i) if i < 4 else (season + 1, min(i - 3, 3))
+        if date(y, m, 1) > today:
+            continue
+        for path, d, gid, txt in re.findall(
+                r'<a href="/statistik/spieldetails/((\d{8})_[^"/]+?_(\d+))">(.*?)</a>', fetch(u) or "", re.S):
+            sc = re.match(r"(\d+) : (\d+)(.*)", text(txt))
+            if sc:
+                h, a = re.match(r"\d{8}_(.+)_gg_(.+)_\d+$", path).groups()
+                out[gid] = {"id": gid, "date": f"{d[4:]}-{d[2:4]}-{d[:2]}", "home": h, "away": a,
+                            "score": [int(sc[1]), int(sc[2])], "so": bool(re.search(r"SO|n\.? ?P", sc[3])),
+                            "urls": [f"https://www.penny-del.org/statistik/spieldetails/{path}"]}
+    return list(out.values())
+
+
+def de(g, raw):
+    rows, sides = [], {}
+    for r in re.findall(r"<tr.*?</tr>", raw[0], re.S):
+        m = re.search(r'alc-highlight">(?:\s|<[^>]*>)*(\d+:\d\d)\s*<', r)
+        d = re.search(r'class="alc-(?:desc">(.*?)</span>|player-info__name[^>]*>(.*?)</div>)', r, re.S)
+        team = re.search(r'alt="([^"]+)" class="alc-team-img"', r)
+        if m and d and team:
+            rows.append((sec(m[1]), html.unescape(team[1]), text(d[1] or d[2]),
+                         [int(x) for x in re.findall(r'alc-font-bold">\s*(\d+)\s*<', r)]))
+    slug = lambda s: re.sub(r"[^a-z]+", "-", s.lower().replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+                            .replace("ß", "ss")).strip("-")
+    for _, t, _, _ in rows:
+        sides[t] = "h" if slug(t) == g["home"] else "a" if slug(t) == g["away"] else None
+    goals, ev, pens = [], {"h": [], "a": []}, []
+    for t, team, d, sc in rows:
+        s = sides[team]
+        if s is None:
+            return game(g, [], {"h": [], "a": []}, [])
+        if d.startswith("Torhüter"):
+            ev[s].append((t, "out" if "aus dem Tor" in d else "in"))
+        elif len(sc) == 2:  # only goals carry the new score
+            goals.append((t, s))
+        elif (p := re.match(r"(\d+) Min\. +Strafe +gegen (.*)", d)):
+            pens.append((s, t, int(p[1]), re.sub(r" wegen.*", "", p[2])))
+    nice = {v: k for k, v in sides.items()}
+    g = {**g, "home": nice.get("h", g["home"]), "away": nice.get("a", g["away"])}
+    if g["score"][0] != g["score"][1] and abs(g["score"][0] - g["score"][1]) == 1 and \
+            sum(s == "h" for _, s in goals) == sum(s == "a" for _, s in goals):
+        g["so"] = True
+    end = max([3600] + [t for t, *_ in rows])
+    return game(g, goals, {s: stints(ev[s], end) for s in "ha"}, penalties(pens, goals), end=end)
+
+
+# ---- Switzerland ---------------------------------------------------------------------------------
+def ch_list(season):
+    out = []
+    for g in json.loads(fetch(f"https://www.nationalleague.ch/api/games?season={season + 1}") or "[]"):
+        if g["gameId"].startswith(f"{season + 1}1105") and g["status"] == "finished" and not g["isExhibition"]:
+            out.append({"id": g["gameId"], "date": g["date"][:10], "home": g["homeTeamName"],
+                        "away": g["awayTeamName"], "score": [g["homeTeamResult"], g["awayTeamResult"]],
+                        "so": g["isShootout"], "urls": [f"https://www.nationalleague.ch/api/games/{g['gameId']}"]})
+    return out
+
+
+def ch(g, raw):
+    j = json.loads(raw[0])
+    goals, ev, pens = [], {"h": [], "a": []}, []
+    for a in (x for t in j["actions"] for x in t["actions"]):
+        s = "h" if a["homeTeam"] else "a"
+        t = int(a["time"][:-2] or 0) * 60 + int(a["time"][-2:])
+        if a["action"] == "goal":
+            goals.append((t, s, a["homeTeamResult"], a["awayTeamResult"]))
+        elif a["action"] in ("in", "out"):
+            ev[s].append((t, a["action"]))
+        elif a["action"] == "foul":
+            pens.append((s, t, a["foulMinutes"], a["playerNumber"]))
+    # only goals that moved the score (not the disallowed ones)
+    seen, kept = [0, 0], []
+    for t, s, h, a in sorted(goals, key=lambda x: (x[0], x[2] + x[3])):
+        if h + a == sum(seen) + 1:
+            seen = [h, a]
+            kept.append((t, s))
+    o = j["overview"]
+    end = 3600 if not (o["isOvertime"] or o["isShootout"]) else max([3600] + [t for t, _ in kept])
+    return game(g, kept, {s: stints(ev[s], end) for s in "ha"}, penalties(pens, kept),
+                (o["homeTeamCoach"], o["awayTeamCoach"]), end)
+
+
+# ---- Austria (ICE) and Denmark: one supplier -----------------------------------------------------
+def _hz_list(host, season):
+    out = []
+    for g in json.loads(fetch(f"{S3}{host}/league-matches/{season}/1.json") or '{"matches": []}')["matches"]:
+        r = g["results"]
+        if g["status"] == "AFTER_MATCH" and not r["contumacy"]:
+            f = r["score"]["final"]
+            out.append({"id": str(g["id"]), "date": g["start_date"][:10], "home": g["home"]["name"],
+                        "away": g["guest"]["name"], "score": [f["score_home"], f["score_guest"]],
+                        "so": r["shooting"], "urls": [f"{S3}{host}/widget/esports/match/{g['id']}.json"]})
+    return out
+
+
+def hz(g, raw):
+    d = json.loads(raw[0])["data"]
+    gd = d["gameData"]
+    end = max(3600, gd["liveTime"] or 0)
+    goals, empty, pens = [], {}, []
+    for s, k in (("h", "home"), ("a", "away")):
+        goals += [(x["gameTime"], s) for x in d[k + "Goals"] or []]
+        pens += [[s, p["startTime"], p["endTime"]] for p in d[k + "Penalties"] or []
+                 if p["penaltyLength"] in (120, 240, 300) and p["endTime"]]
+        empty[s] = stints([(c["gametime"], "in" if c["action"] == "on" else "out")
+                           for c in d[k + "GoalKeeperChanges"] or []], end)
+    off = gd["teamOfficials"] or {}
+    who = [" ".join(filter(None, (c.get("firstname"), c.get("lastname")))) if (c := off.get("headcoach" + k)) else None
+           for k in ("home", "away")]
+    return game(g, goals, empty, pens, who, end)
+
+
+# ---- Sweden --------------------------------------------------------------------------------------
+def se_list(season):
+    out = []
+    for sid in SHL.get(season, []):
+        day = None
+        for r in re.findall(r"<tr>.*?(?=<tr>|</table>)", fetch(f"https://stats.swehockey.se/ScheduleAndResults/Schedule/{sid}")
+                            or "", re.S):
+            d = re.search(r">(\d{4}-\d\d-\d\d)<", r)
+            day = d[1] if d else day
+            m = re.search(r"/Game/Events/(\d+)'.*?>\s*(\d+)\s-\s(\d+)\s*</a>", r, re.S)
+            t = next((x for x in map(text, re.findall(r"<td[^>]*>(.*?)</td>", r, re.S))
+                      if " - " in x and not re.match(r"[\d(]", x)), None)
+            if m and t:
+                h, a = t.split(" - ", 1)
+                out.append({"id": m[1], "date": day, "home": h.strip(), "away": a.strip(),
+                            "score": [int(m[2]), int(m[3])],
+                            "so": len(re.findall(r"\d+-\d+", (re.search(r"\([\d, -]+\)", r) or [""])[0])) > 4,
+                            "urls": [f"https://stats.swehockey.se/Game/{k}/{m[1]}" for k in ("Events", "LineUps")]})
+    return out
+
+
+def se(g, raw):
+    g = {**g, "away": re.split(r" (?:Kvartsfinal|Semifinal|Final|Åttondel|Play)", g["away"])[0]}
+    if not g["date"] and (m := re.search(r"\b(20\d\d-\d\d-\d\d) \d\d:\d\d", text(raw[0]))):
+        g["date"] = m[1]  # the play-off schedule has no dates
+    # the page nests cells wrongly, so read the cells of each row in order
+    rows = [[text(c) for c in re.findall(r"<td[^>]*>(.*?)(?=<td|</tr>)", r + "</tr>", re.S)]
+            for r in re.split(r"<tr[^>]*>", raw[0])]
+    start = next((i for i, r in enumerate(re.split(r"<tr[^>]*>", raw[0])) if "Goalkeeper Summary" in r), 0)
+    codes = []
+    for r in rows[start:]:  # the goalie summary lists the home goalies first
+        c = next((x for x in r if re.fullmatch(r"[A-ZÅÄÖa-z0-9]{2,5}", x)), None)
+        if c and any("%" in x for x in r) and c not in codes:
+            codes.append(c)
+    goals, ev, pens, prev = [], {"h": [], "a": []}, [], [0, 0]
+    act = [(sec(r[0]), r) for r in rows if len(r) >= 3 and re.fullmatch(r"\d+:\d\d", r[0])]
+    act.reverse()  # newest first on the page
+    if len(codes) != 2:
+        return game(g, [], {"h": [], "a": []}, [])
+    side = {codes[0]: "h", codes[1]: "a"}
+    for t, r in act:
+        s = side.get(r[2])
+        if (m := re.match(r"(\d+)-(\d+) \(", r[1])):
+            sc = [int(m[1]), int(m[2])]
+            if sum(sc) == sum(prev) + 1:
+                goals.append((t, "h" if sc[0] > prev[0] else "a"))
+                prev = sc
+        elif r[1].startswith("GK") and s:
+            ev[s].append((t, r[1].split()[1].lower()))
+        elif re.match(r"(2|5|4|2\+2) min", r[1]) and s and (m := re.search(r"\((\d+:\d\d) - (\d+:\d\d)\)", r[-1])):
+            pens.append([s, sec(m[1]), sec(m[2])])
+    end = max([3600] + [t for t, *_ in act])
+    if g["score"][0] != g["score"][1] and prev[0] == prev[1]:
+        g["so"] = True
+    c = [None, None]
+    if len(raw) > 1 and raw[1]:
+        c = ([text(x) for x in re.findall(r"Head Coach:\s*</strong>(.*?)</td>", raw[1], re.S)] + [None, None])[:2]
+        if raw[1].count("Head Coach:") != 2:
+            c = [None, None]  # one is missing: we could not tell whose it is
+    return game(g, goals, {s: stints(ev[s], end) for s in "ha"}, pens, c, end)
+
+
+# ---- Czechia -------------------------------------------------------------------------------------
+CZ_ALIAS = {"HKM": "MHK"}
+PULL_TXT = re.compile(r"bez (?:brankář|gólman|golman)|(?:odvol|stah|stáh)\w* (?:\w+ ){0,3}(?:brankář|gólman)|"
+                      r"brankář\w* (?:\w+ ){0,3}(?:odvol|opou|střídač|lavič)|v šesti\b|šest\w* (?:hráč|bruslař|v poli)|"
+                      r"šest na (?:čtyři|pět|tři)|(?:vyj\w+|odj\w+) z bran|míří na (?:střídačku|lavičku)|"
+                      r"\b(?:branka|brána|klec|svatyně)(?: \w+){0,2} prázdná|prázdná (?:\w+ ){0,2}(?:branka|brána|klec|svatyně)|"
+                      r"hr\w+ (?:\w+ ){0,3}power ?play|power ?play", re.I)
+
+NOT_YET = re.compile(r"uvidíme|\bzda\b|\baby\b|nepřipad|nedost|nepouštěj|k odvolání", re.I)  # "we will see whether..."
+
+
+def cz_list(season):
+    out, d = [], date(season, 9, 1)
+    last = min(date.today(), date(season + 1, 5, 5))
+    days = [d + timedelta(i) for i in range((last - d).days + 1)]
+    cached = ROOT / f"cz_days_{season}.json"
+    seen = json.loads(cached.read_text(encoding="utf-8")) if cached.exists() else {}
+    def day(x):
+        k = f"{x:%Y-%m-%d}"
+        if k not in seen:
+            m = (json.loads(fetch(f"https://json.esports.cz/hokejcz/scoreboard/{k}.json") or "{}") or {})
+            return k, (m.get("101") or {}).get("matches", []) if isinstance(m, dict) else []
+        return k, seen[k]
+    with ThreadPoolExecutor(WORKERS) as ex:
+        for k, ms in ex.map(day, days):
+            if k < f"{date.today() - timedelta(2):%Y-%m-%d}":
+                seen[k] = [{q: m[q] for q in ("hokejcz_id", "home", "visitor", "score_home", "score_visitor", "match_status")
+                            if q in m} for m in ms]
+            for m in ms:
+                if m.get("match_status") == "po zápase":
+                    hid = m["hokejcz_id"]
+                    out.append({"id": str(hid), "date": k, "home": m["home"]["short_name"],
+                                "away": m["visitor"]["short_name"], "score": [m["score_home"], m["score_visitor"]],
+                                "codes": [m["home"]["shortcut"], m["visitor"]["shortcut"]],
+                                "urls": [f"https://www.hokej.cz/zapas/{hid}",
+                                         f"https://s3-eu-west-1.amazonaws.com/hokej.cz/match/{season}/full/{hid}.json"]})
+    cached.write_text(json.dumps(seen, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+def cz(g, raw):
+    """The box score says how long each goalie played, and who was on the ice at each goal, but not when
+    a goalie left. When: played to the end with an empty net and no goal -> the end minus the missing
+    time; a goal into the empty net -> that goal minus the missing time; else the commentary's minute."""
+    page = raw[0]
+    side = {CZ_ALIAS.get(c, c): s for c, s in zip(g["codes"], "ha")}
+    of = lambda c: side.get(CZ_ALIAS.get(c, c))
+    parts = page.split("col-soupisky-visitor")
+    goalies, toi = {"h": set(), "a": set()}, {"h": 0, "a": 0}
+    for s, part in zip("ha", (parts[0].split("col-soupisky-home")[-1], parts[1] if len(parts) > 1 else "")):
+        for pid, t in re.findall(r'<td>B</td>\s*<td[^>]*><strong>(?:<del>)?\s*<a href="/hrac/([^"]+)">.*?</td>\s*'
+                                 r"<td[^>]*>([\d:]*)</td>", part, re.S):
+            goalies[s].add(pid)
+            toi[s] += sec(t) if ":" in t else 0
+    goals, pens, on = [], [], []
+    trs = re.findall(r"<tr.*?</tr>", page, re.S)
+    for i, r in enumerate(trs):
+        td = re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)
+        if len(td) < 3 or not re.fullmatch(r"\s*\d+:\d\d\s*", td[0]) or not of(text(td[1])):
+            continue
+        t, s = sec(td[0]), of(text(td[1]))
+        if len(td) >= 5:
+            goals.append((t, s))
+            ice = [set(re.findall(r'/hrac/([^"]+)"', x)) for x in trs[i + 1:i + 3] if "row-plus-minus" in x]
+            if len(ice) == 2:
+                for who, x in zip((s, "a" if s == "h" else "h"), ice):
+                    if len(x) >= 4 and not x & goalies[who]:
+                        on.append((t, who))  # no goalie of his team on the ice
+        elif (m := re.match(r"(\d+)(?:\s*\+\s*(\d+))? min", text(td[3]))):
+            pens.append((s, t, int(m[1]) + (int(m[2]) if m[2] and int(m[2]) == 2 else 0), text(td[2])))
+    goals = sorted(goals)
+    ot = len([1 for t, _ in goals if t > 3600]) > 0 or sum(1 for _, s in goals if s == "h") == sum(
+        1 for _, s in goals if s == "a")
+    fouls = [(t, w) for w, t, *_ in pens]
+    over = [t for t, _ in goals if t > 3600]
+    end = over[-1] if over else 3900
+    com = json.loads(raw[1]) if len(raw) > 1 and raw[1] else {}
+    items = next(iter((com.get("comments") or {}).values()), []) or []
+    items = [items] if isinstance(items, dict) else items
+    said, coach = [], [None, None]
+    for it in items:
+        m = it.get("message")
+        if not isinstance(m, str):
+            continue
+        if re.search(r"vodní sestavy", m, re.I) and coach == [None, None]:
+            c = [x.strip(" .") for x in re.findall(r"Trenér(?:i)?:?\s*(?:</b>)?:?\s*([^<\n,(]+)", m)]
+            coach = c if len(c) == 2 else coach
+        if isinstance(it.get("time"), str) and re.fullmatch(r"\d+:\d\d", it["time"]) and PULL_TXT.search(m) \
+                and not NOT_YET.search(m):
+            said.append(sec(it["time"]))
+    empty, approx = {"h": [], "a": []}, False
+    for s in "ha":
+        gone = (end if ot else 3600) - toi[s]
+        # up to 15 s is a delayed penalty, unless he was missing when they conceded
+        if toi[s] < 1800 or gone < (4 if any(w == s and (t, s) not in goals for t, w in on) else 15):
+            continue
+        bare = [t for t, w in on if w == s]
+        late = sorted(t for t in said if t >= 3000)
+        first = min(bare + late, default=None)
+        bare = sorted({t for t, w in on if w == s and t >= 2400})
+        if ot and not bare:  # out until he tied the game
+            bare = [t for t, w in goals if w == s and t <= 3600][-1:]
+        words = sorted(t for t in said if t >= 2700)
+        nets, prev, est = [], 2400, False
+        for x in bare:  # each goal without a goalie ends a spell; the commentary says when it began
+            w = next((t for t in words if prev < t <= x), None)
+            nets.append([w, x])
+            prev = x + 3
+        tail = None if ot else next((t for t in words if t > prev), None)
+        if len(nets) == 1 and tail is None and x - gone > 2400 and (w is None or w >= x - gone - 20):
+            nets = [[x - gone, x]]  # one spell only: exact
+        elif not nets:
+            nets = [[3600 - gone, 3600]]
+            if tail and tail < 3600 - gone - 45:  # gone, back, gone again
+                nets, est = [[tail, min(3600, tail + gone)]], True
+        else:
+            est = True
+            for i, n in enumerate(nets):
+                back = nets[i - 1][1] if i else 0
+                a = n[0] if n[0] is not None else n[1] - 15
+                # out for a power play: the spell began with the penalty
+                pen = [t for t, w in fouls if w != s and max(back, n[1] - 90) <= t <= max(a, n[1] - 15)]
+                n[0] = min([a] + pen[-1:])
+                n[0] = min(max(n[0], n[1] - gone, back), n[1] - 5)  # he left before the goal, not with it
+            left = gone - sum(b - a for a, b in nets)
+            if left > 0 and tail is None:  # nobody mentions another spell: the known ones were longer
+                for i, n in enumerate(nets):
+                    more = min(left, n[0] - (nets[i - 1][1] + 20 if i else 2700))
+                    n[0] -= max(0, more)
+                    left -= max(0, more)
+            elif not ot and left > 10:
+                nets.append([max(3600 - left, nets[-1][1] + 1), 3600])
+        empty[s] = nets
+        approx = approx or est
+    if sum(1 for _, s in goals if s == "h") == sum(1 for _, s in goals if s == "a"):
+        g = {**g, "so": True}
+    return game(g, goals, empty, penalties(pens, goals), coach, end if ot else 3600, approx)
+
+
+LEAGUES = {
+    "fi": ("Liiga", "Finland", fi_list, fi),
+    "de": ("DEL", "Germany", de_list, de),
+    "ch": ("National League", "Switzerland", ch_list, ch),
+    "at": ("ICE Hockey League", "Austria", lambda s: _hz_list("icehl.hokejovyzapis.cz", s), hz),
+    "se": ("SHL", "Sweden", se_list, se),
+    "dk": ("Metal Ligaen", "Denmark", lambda s: _hz_list("den.hokejovyzapis.cz", s), hz),
+    "cz": ("Extraliga", "Czechia", cz_list, cz),
+}
+
+
+def collect(league, season, log=print, reparse=False):
+    """Download the reports that are missing and return every parsed game of the season."""
+    lister, parse = LEAGUES[league][2:]
+    raw_dir = ROOT / "raw" / league
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    out_file = ROOT / f"{league}_{season}.json"
+    index = ROOT / f"{league}_{season}_list.json"
+    have = json.loads(out_file.read_text(encoding="utf-8")) if out_file.exists() and not reparse else {}
+    if reparse and index.exists():
+        games = json.loads(index.read_text(encoding="utf-8"))
+    else:
+        games = lister(season)
+        index.write_text(json.dumps(games, ensure_ascii=False), encoding="utf-8")
+    recent = f"{datetime.now(BERLIN).date() - timedelta(2):%Y-%m-%d}"
+    bad = []
+
+    def one(g):
+        g = {**g, "league": league, "season": season}
+        p = raw_dir / f"{g['id']}.gz"
+        # reports get corrected in the first days: read those again
+        if not p.exists() or (not reparse and g["date"] >= recent):
+            raw = [fetch(u) for u in g["urls"]]
+            if raw[0] is None:
+                return None
+            p.write_bytes(gzip.compress(json.dumps(raw, ensure_ascii=False).encode("utf-8")))
+        raw = json.loads(gzip.decompress(p.read_bytes()))
+        try:
+            return parse(g, raw)
+        except Exception as e:
+            bad.append(f"{g['id']}: {e.__class__.__name__} {e}")
+            return None
+
+    todo = [g for g in games if g["id"] not in have or g["date"] >= recent]
+    with ThreadPoolExecutor(WORKERS) as ex:
+        for r in ex.map(one, todo):
+            if r:
+                have[r["id"]] = r
+    out_file.write_text(json.dumps(have, ensure_ascii=False), encoding="utf-8")
+    log(f"{league} {season}: {len(games)} finished games, {len(todo)} read, "
+        f"{sum(not g['ok'] for g in have.values())} with goals that do not add up"
+        + (f", {len(bad)} unreadable ({bad[0][:120]})" if bad else ""))
+    return list(have.values())

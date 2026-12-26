@@ -1,0 +1,247 @@
+"""Head coaches for the goalie-pull study: who was behind the bench in each game.
+
+Austria, Czechia, Denmark, Sweden and Switzerland name the coach in the game report; those names only need
+tidying (typos, "Surname First", "R. Reichel"). Finland and Germany do not, so their coaches come from
+SEED (checked by hand, 26 Dec 2026) plus a daily look at:
+  Finland  the coach column of Wikipedia's season article, where a change carries the date of its source
+  Germany  the "Trainer" on each club page of penny-del.org; a change is dated to the day it was seen
+What the daily look finds is kept in data/pulls/coaches.json.
+"""
+import difflib
+import html
+import json
+import re
+import unicodedata
+from collections import Counter, defaultdict
+from datetime import date, datetime
+
+from .pullfeeds import ROOT, fetch
+
+FILE = ROOT / "coaches.json"
+WIKI = "https://en.wikipedia.org/w/index.php?action=raw&title={a}%E2%80%93{b:02d}_Liiga_season"
+# team -> [(first day, coach)]
+SEED = {
+    "fi": {
+        "HIFK": [("2025-08-01", "Olli Jokinen"), ("2026-10-21", "Tommi Miettinen")],
+        "HPK": [("2025-08-01", "Mikko Manner")],
+        "Ilves": [("2025-08-01", "Tommi Niemelä")],
+        "Jokerit": [("2026-08-01", "Tomek Valtonen"), ("2026-09-27", "Juuso Hahl")],
+        "Jukurit": [("2025-08-01", "Jonne Virtanen")],
+        "JYP": [("2025-08-01", "Petri Matikainen")],
+        "KalPa": [("2025-08-01", "Sami Tervonen")],
+        "K-Espoo": [("2025-08-01", "Jyrki Aho")],
+        "KooKoo": [("2025-08-01", "Jouko Myrrä"), ("2026-10-07", "Kai Suikkanen")],
+        "Kärpät": [("2025-08-01", "Petri Karjalainen")],
+        "Lukko": [("2025-08-01", "Tomi Lämsä")],
+        "Pelicans": [("2025-08-01", "Sami Kapanen"), ("2026-12-14", "Andreas Johansson")],
+        "SaiPa": [("2025-08-01", "Raimo Helminen")],
+        "Sport": [("2025-08-01", "Juuso Hahl"), ("2025-10-14", "Doug Shedden"), ("2025-12-10", "Jussi Tapio"),
+                  ("2026-08-01", "Lauri Mikkola")],
+        "TPS": [("2025-08-01", "Toni Söderholm")],
+        "Ässät": [("2025-08-01", "Jarno Pikkarainen")],
+        "Tappara": [("2025-08-01", "Rikard Grönborg"), ("2026-08-01", "Kari Jalonen"),
+                    ("2026-10-19", "Fredrik Norrena"), ("2026-11-24", "Jukka Rautakorpi")],
+    },
+    "de": {
+        "Adler Mannheim": [("2025-08-01", "Dallas Eakins")],
+        "Augsburger Panther": [("2025-08-01", "Bill Peters")],
+        # Sundblad was let go the day after the 1:6 of 26 Nov; Fleming was presented on Monday 1 Dec
+        "Dresdner Eislöwen": [("2025-08-01", "Niklas Sundblad"), ("2025-11-27", "interim"),
+                              ("2025-12-01", "Gerry Fleming")],
+        "EHC Red Bull München": [("2025-08-01", "Oliver David")],
+        "ERC Ingolstadt": [("2025-08-01", "Mark French")],
+        "Eisbären Berlin": [("2025-08-01", "Serge Aubin"), ("2026-08-01", "Éric Dubois")],
+        "Grizzlys Wolfsburg": [("2025-08-01", "Mike Stewart"), ("2026-03-06", "Tyler Haskins")],
+        "Iserlohn Roosters": [("2025-08-01", "Stefan Nyman")],
+        "Krefeld Pinguine": [("2026-08-01", "Thomas Popiesch")],
+        "Kölner Haie": [("2025-08-01", "Kari Jalonen"), ("2026-08-01", "Thomas Berglund"),
+                        ("2026-12-24", "Manuel Kofler")],
+        "Löwen Frankfurt": [("2025-08-01", "Tom Rowe"), ("2025-11-06", "Tom Pokel"), ("2026-12-14", "Rob Collins")],
+        "Nürnberg Ice Tigers": [("2025-08-01", "Mitch O'Keefe")],
+        "Pinguins Bremerhaven": [("2025-08-01", "Alexander Sulzer")],
+        "Schwenninger Wild Wings": [("2025-08-01", "Steve Walker")],
+        "Straubing Tigers": [("2025-08-01", "Craig Woodcroft")],
+    },
+}
+WIKI_NAME = {"Kiekko-Espoo": "K-Espoo"}
+
+
+ALIAS = {"Stewart Mike": "Mike Stewart", "m.ojanen": "Marko Ojanen",
+         "Casper Stockfish": "Casper Stockfisch"}  # as typed in the reports
+
+
+def key(s):
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z]+", " ", s).strip()
+
+
+def _same(a, b):
+    """Two spellings of one person?"""
+    x, y = key(a).split(), key(b).split()
+    if not x or not y:
+        return False
+    if sorted(x) == sorted(y):
+        return True
+    if x[-1] == y[-1] and x[0][0] == y[0][0] and (len(x[0]) == 1 or len(y[0]) == 1):
+        return True  # R. Reichel
+    return difflib.SequenceMatcher(None, " ".join(sorted(x)), " ".join(sorted(y))).ratio() >= 0.86
+
+
+def _nice(s):
+    return " ".join(w.capitalize() if w.isupper() or w.islower() else w for w in re.split(r"[ .]+", s) if w)
+
+
+def tidy(games):
+    """Give every coach one spelling per team: the most used one. Returns {(game id, side): coach}."""
+    names = defaultdict(Counter)
+    for g in games:
+        for s in "ha":
+            g["coach"][s] = ALIAS.get(g["coach"][s], g["coach"][s])
+        for s, t in (("h", g["home"]), ("a", g["away"])):
+            if g["coach"][s] and len(key(g["coach"][s])) > 4:
+                names[g["league"], t][g["coach"][s]] += 1
+    canon = {}
+    for t, c in names.items():
+        kept = []
+        for n, _ in sorted(c.items(), key=lambda x: (-x[1], -len(x[0]))):
+            # a surname alone, or a first name mistyped once or twice
+            hit = next((k for k in kept if _same(n, k) or c[n] <= 3 and c[k] >= 10
+                        and key(n).split()[-1] == key(k).split()[-1]), None)
+            if not hit:
+                kept.append(n)
+            canon[t, n] = hit or n
+    # one spelling across teams too: a coach keeps his record when he moves
+    everyone = Counter()
+    for g in games:
+        for s, t in (("h", g["home"]), ("a", g["away"])):
+            n = canon.get(((g["league"], t), g["coach"][s]))
+            if n:
+                everyone[n] += 1
+    glob, by_words = {}, {}
+    for n, _ in everyone.most_common():
+        k = " ".join(sorted(key(n).split()))
+        glob[n] = by_words.setdefault(k, n)
+    out = {}
+    for g in games:
+        for s, t in (("h", g["home"]), ("a", g["away"])):
+            n = canon.get(((g["league"], t), g["coach"][s]))
+            if n:
+                out[g["league"], g["id"], s] = _nice(glob[n])
+    return out
+
+
+def _load():
+    return json.loads(FILE.read_text(encoding="utf-8")) if FILE.exists() else {}
+
+
+def history(league):
+    """team -> [(first day, coach)], seed and later finds, oldest first."""
+    out = {t: [tuple(x) for x in v] for t, v in SEED.get(league, {}).items()}
+    for t, v in _load().get(league, {}).items():
+        out[t] = sorted(set(out.get(t, [])) | {tuple(x) for x in v})
+    return out
+
+
+def on_day(hist, day):
+    now = None
+    for d, c in hist or []:
+        if d <= day:
+            now = c
+    return now
+
+
+def _liiga(season):
+    page = fetch(WIKI.format(a=season, b=(season + 1) % 100)) or ""
+    table = page.split("!Head coach", 1)[-1].split("\n|}", 1)[0]
+    out = {}
+    for row in table.split("\n|-")[1:]:
+        cells = [c for c in row.split("\n|") if c.strip()]
+        if len(cells) < 3:
+            continue
+        link = lambda s: re.sub(r".*\|", "", s)
+        team = re.search(r"\[\[([^\]]+)\]\]", cells[0])
+        if not team:
+            continue
+        team = WIKI_NAME.get(link(team[1]), link(team[1]))
+        # <s>[[old]]</s><ref>... date = ...</ref><small>14 Oct 2025</small><br/>[[new]]. The source is about his
+        # leaving or his hiring, the small date is sometimes wrong: the later of the two is the change
+        out[team], since = [], f"{season}-08-01"
+        for part in re.split(r"<br ?/?>", cells[2]):
+            who = re.search(r"\[\[([^\]]+)\]\]", part)
+            who = link(who[1]) if who else re.sub(r"<ref.*|<[^>]+>|\{\{.*?\}\}", "", part, flags=re.S).strip()
+            if who:
+                out[team].append((since, who))
+            ds = re.findall(r"\| *date *= *(\d{4}-\d\d-\d\d)", part)
+            for x in re.findall(r"<small>\s*(\d{1,2} \w{3} \d{4})", part):
+                try:
+                    ds.append(f"{datetime.strptime(x, '%d %b %Y'):%Y-%m-%d}")
+                except ValueError:
+                    pass
+            if "<s>" in part and ds:
+                since = max(ds)
+    return out
+
+
+def _del():
+    out = {}
+    teams = {t: re.sub(r"[^a-z]+", "-", t.lower().replace("ä", "ae").replace("ö", "oe").replace("ü", "ue"))
+             for t in SEED["de"]}
+    for t, slug in teams.items():
+        if t == "Dresdner Eislöwen":  # relegated in 2026
+            continue
+        m = re.search(r"<th>Trainer:</th>\s*<td>(.*?)</td>", fetch(f"https://www.penny-del.org/teams/{slug}/infos") or "",
+                      re.S)
+        if m and m[1].strip():
+            out[t] = html.unescape(re.sub(r"\s+", " ", m[1])).strip().split(",")[0]
+    return out
+
+
+def refresh(season, log=print):
+    """Look for new coaches in Finland and Germany. Never raises."""
+    st = _load()
+    try:
+        cur = history("fi")
+        for t, rows in _liiga(season).items():
+            last = cur.get(t, [])
+            for d, c in rows:
+                if not any(_same(c, x) for _, x in last) or not last:
+                    st.setdefault("fi", {}).setdefault(t, []).append([d, c])
+                    log(f"coach: {t} {c} since {d}")
+    except Exception as e:
+        log(f"coaches Finland: {e.__class__.__name__}: {str(e)[:120]}")
+    try:
+        cur = history("de")
+        for t, c in _del().items():
+            now = on_day(cur.get(t), "9999")
+            if not now or not _same(c, now):
+                st.setdefault("de", {}).setdefault(t, []).append([f"{date.today()}", c])
+                log(f"coach: {t} {c} (was {now})")
+    except Exception as e:
+        log(f"coaches Germany: {e.__class__.__name__}: {str(e)[:120]}")
+    st["checked"] = f"{datetime.now():%Y-%m-%d %H:%M}"
+    FILE.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def assign(games):
+    """Fill g['coach'] of every game in place; gaps in a report take the coach of the games around it."""
+    names = tidy(games)
+    hist = {lg: history(lg) for lg in SEED}
+    by_team = defaultdict(list)
+    for g in games:
+        for s, t in (("h", g["home"]), ("a", g["away"])):
+            c = names.get((g["league"], g["id"], s))
+            if not c and g["league"] in hist:
+                c = on_day(hist[g["league"]].get(t), g["date"])
+            g["coach"][s] = c
+            by_team[g["league"], t].append((g["date"], g, s))
+    for rows in by_team.values():
+        rows.sort(key=lambda r: (r[0], r[1]["id"]))
+        for i, (_, g, s) in enumerate(rows):
+            if g["coach"][s] is None:
+                before = next((r[1]["coach"][r[2]] for r in rows[i - 1::-1] if r[1]["coach"][r[2]]), None) if i else None
+                after = next((r[1]["coach"][r[2]] for r in rows[i + 1:] if r[1]["coach"][r[2]]), None)
+                if before == after or not after:
+                    g["coach"][s] = before
+                elif not before:
+                    g["coach"][s] = after
+    return games

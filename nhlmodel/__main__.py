@@ -158,6 +158,11 @@ def cmd_teamgoals(a):
     teamgoals.report()
 
 
+def cmd_pulls(a):
+    from . import pulls
+    pulls.run(a.league, fetch=not a.no_fetch, publish=a.publish, reparse=a.reparse)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="nhlmodel")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -225,6 +230,13 @@ def main(argv=None):
     p.set_defaults(f=cmd_publish)
     p = sub.add_parser("telegram-test", help="send one test message to the Telegram chat")
     p.set_defaults(f=cmd_telegram_test)
+    p = sub.add_parser("pulls", help="European leagues: who pulls the goalie when trailing by three")
+    p.add_argument("--league", action="append", choices=["fi", "de", "ch", "at", "se", "dk", "cz"],
+                   help="only this league (repeatable; default: all)")
+    p.add_argument("--no-fetch", action="store_true", help="only the reports already on disk")
+    p.add_argument("--reparse", action="store_true", help="read the saved reports again (after a change of the readers)")
+    p.add_argument("--publish", action="store_true", help="also copy the result to betken.cz's database")
+    p.set_defaults(f=cmd_pulls)
     p = sub.add_parser("backtest", help="walk-forward backtest")
     p.add_argument("--start", required=True)
     p.add_argument("--end")

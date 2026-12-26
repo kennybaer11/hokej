@@ -149,6 +149,28 @@ pick is logged, after `paste` and after the daily settlement. `py -m nhlmodel pu
 Both read `DATABASE_URL`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` from environment variables or
 from `C:\Users\kenny\posession\scraper\.env` (`nhlmodel/config.py`). This repository holds no secrets.
 
+## Goalie pulls at three down (Europe)
+
+Which teams empty the net when they trail by three, when, on a power play or not, and who scores next.
+Separate from the points model. Leagues: Liiga, DEL, National League, ICE Hockey League (Austria), SHL,
+Metal Ligaen, Extraliga; last season and this one. The Alps Hockey League is not covered: its data
+service only accepts the league's own site.
+
+```powershell
+py -m nhlmodel pulls                         # read the new games, print the table per league
+py -m nhlmodel pulls --publish               # the same, and replace the tables behind betken.cz/hockey/pulls
+py -m nhlmodel pulls --no-fetch --reparse    # work everything out again from the saved reports
+```
+
+The watcher on the laptop does the `--publish` run once a day (the server backup does not). What counts as a
+situation and how the chance for the next game is worked out is described at the top of `nhlmodel/pulls.py`.
+
+- `pullfeeds.py` reads the official game reports (`data/pulls/`). Czechia publishes only each goalie's minutes, so
+  the time is worked out from them, the goals, the penalties and the commentary; `approx` marks an estimate.
+  The Danish report leaves out roughly one pull in six.
+- `pullcoach.py` has the coaches. Finland and Germany do not name them in the report: past changes are typed in
+  (`SEED`), new ones are looked up on Wikipedia and penny-del.org. The other leagues name the coach per game.
+
 ## Paper trading (step 4)
 
 Run it for 4–6 weeks before betting real money. Daily routine:
