@@ -4,6 +4,9 @@ Seven European top leagues, last season and this one (pullfeeds.py reads the rep
 
 A SITUATION is a team trailing by exactly three in the last ten minutes (from 50:00) for at least MIN_DOWN
 seconds, or pulling its goalie at three down at any time in the third period. One per team and game.
+When nobody was pulled, the deficit must have been there by 57:00 (LATEST): with less than three minutes left the
+coach hardly had the chance. A pull always counts.
+Only this season counts; until the end of October last season is added, because there is too little yet (in_use).
   pulled    the net was emptied while three down. Not counted: a delayed penalty (the goalie leaves for an extra
             skater until the whistle: a short spell that ends with a penalty on the opponent).
   how       pp   the opponent had more men in the box when the goalie left
@@ -21,8 +24,22 @@ from datetime import datetime, timezone
 
 from . import config, pullcoach, pullfeeds, pullgames
 
-FROM, MIN_DOWN, PRIOR, MAX_EMPTY = 3000, 60, 4, 480
-SEASONS = (2025, 2026)
+FROM, LATEST, MIN_DOWN, PRIOR, MAX_EMPTY = 3000, 3420, 60, 4, 480
+
+
+def seasons(day=None):
+    """The last season and this one, by the year they start in; a new one starts in August."""
+    d = day or datetime.now()
+    y = d.year if d.month >= 8 else d.year - 1
+    return y - 1, y
+
+
+def in_use(day=None):
+    """The seasons that count: this one, from August to October the last one too."""
+    d = day or datetime.now()
+    return seasons(d) if 8 <= d.month <= 10 else seasons(d)[1:]
+
+
 OUT = pullfeeds.ROOT / "situations.json"
 
 
@@ -56,7 +73,7 @@ def situations(g):
         # when was it exactly three?
         marks = [2400] + [t for t, _ in goals if 2400 < t < 3600] + [3600]
         spans = [(a, b) for a, b in zip(marks, marks[1:]) if b > a and _margin(goals, side, a) == 3]
-        down = sum(max(0, b - max(a, FROM)) for a, b in spans)
+        down = sum(max(0, b - max(a, FROM)) for a, b in spans if a <= LATEST)
         pulls = []
         for a, b in nets:
             if _margin(goals, side, a) == 3:
@@ -95,11 +112,11 @@ def situations(g):
 def load(leagues, fetch=True, log=print, reparse=False):
     games = []
     for lg in leagues:
-        for season in SEASONS:
+        for season in seasons():
             f = pullfeeds.ROOT / f"{lg}_{season}.json"
             try:
                 # a finished season is read once
-                if fetch and (season == SEASONS[-1] or not f.exists()) or reparse:
+                if fetch and (season == seasons()[-1] or not f.exists()) or reparse:
                     pullfeeds.collect(lg, season, log, reparse and not fetch)
             except Exception as e:  # one league's site being down must not stop the others
                 log(f"{lg} {season}: {e.__class__.__name__}: {str(e)[:150]}")
@@ -117,9 +134,12 @@ def rate(rows):
 def teams(games, rows):
     """One row per team of this season: current coach, his record and the one before him, next-time chance."""
     latest, since, prev = {}, {}, {}
+    newest = {}  # per league: before its first game of a new season the teams of the last one are shown
+    for g in games:
+        newest[g["league"]] = max(newest.get(g["league"], 0), g["season"])
     stood = Counter(((g["league"], g[t]), g["coach"][s]) for g in games for s, t in (("h", "home"), ("a", "away")))
     for g in sorted(games, key=lambda g: (g["date"], g["id"])):
-        if g["season"] != SEASONS[-1]:
+        if g["season"] != newest[g["league"]]:
             continue
         for s, t in (("h", g["home"]), ("a", g["away"])):
             k, c = (g["league"], t), g["coach"][s]
@@ -174,7 +194,8 @@ mmss = lambda t: "-" if t is None else "%d:%02d" % divmod(int(t), 60)
 
 def report(games, rows, log=print):
     clean = [r for r in rows if not r["late"]]
-    log(f"\n{len(games)} games; {len(clean)} times a team trailed by three late on"
+    n = sum(g["season"] in in_use() for g in games)
+    log(f"\n{n} games in {' and '.join(f'{y}/{y % 100 + 1}' for y in in_use())}; {len(clean)} times a team trailed by three late on"
         f" (+ {len(rows) - len(clean)} only after an empty-net goal, not counted)\n")
     log(f"{'league':16} {'trailed':>7} {'pulled':>7} {'rate':>5} {'on PP':>6} {'even':>5} {'median':>7} "
         f"{'earliest':>8} {'scored 1st':>10} {'conceded 1st':>12} {'neither':>8}")
@@ -223,7 +244,7 @@ def push(games, rows, log=print, fixtures=None):
     import psycopg
     n = defaultdict(int)
     for g in games:
-        n[g["league"]] += 1
+        n[g["league"]] += g["season"] in in_use()
     a = [[{**r, "key": f"{r['league']}|{r['game']}|{r['team']}", "day": r["date"], "score_for": r["score"][0],
            "score_against": r["score"][1]}.get(c) for c in COLS] for r in rows]
     b = [[{**t, "games": n[t["league"]]}.get(c) for c in TCOLS] for t in teams(games, rows)]
@@ -266,10 +287,10 @@ def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
     leagues = leagues or list(pullfeeds.LEAGUES)
     pullfeeds.ROOT.mkdir(parents=True, exist_ok=True)
     if fetch:
-        pullcoach.refresh(SEASONS[-1], log)
+        pullcoach.refresh(seasons()[-1], log)
     games = [g for g in load(leagues, fetch, log, reparse) if g["ok"]]
     pullcoach.assign(games)
-    rows = sorted((r for g in games for r in situations(g)), key=lambda r: (r["date"], r["league"], r["team"]))
+    rows = sorted((r for g in games if g["season"] in in_use() for r in situations(g)), key=lambda r: (r["date"], r["league"], r["team"]))
     OUT.write_text(json.dumps({"updated": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%MZ}", "rows": rows,
                                "teams": teams(games, rows)}, ensure_ascii=False, indent=0), encoding="utf-8")
     report(games, rows, log)

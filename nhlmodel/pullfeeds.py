@@ -33,7 +33,7 @@ UA = "hokej-stats/1.0"
 PAUSE, WORKERS = 0.3, 2  # per league: two requests at a time, a pause after each
 S3 = "https://s3.dualstack.eu-west-1.amazonaws.com/"
 # season = the year it starts in
-SHL = {2025: ["18263", "19791"], 2026: ["20961"]}  # swehockey ids: regular season, play-offs
+SHL = {2025: ["18263", "19791"], 2026: ["20961"]}  # swehockey ids: regular season, play-offs; add each new one by hand
 DEL_MONTHS = ["september", "oktober", "november", "dezember", "januar", "februar", "maerz"]
 BERLIN = ZoneInfo("Europe/Berlin")
 
