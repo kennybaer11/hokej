@@ -289,6 +289,11 @@ def report(rows, log=print):
         toicheck.report(log)
     except Exception as e:
         log(f"Ice time check failed: {e}")
+    from . import roletest
+    try:
+        roletest.report(log)
+    except Exception as e:
+        log(f"Role-change test failed: {e}")
     log("\nHow to read it: CLV says whether you got better prices than the market settled on - it becomes"
         "\nmeaningful after ~50-100 picks. ROI needs many hundreds of picks before it means much; the ± is a"
         "\n95% interval.")
