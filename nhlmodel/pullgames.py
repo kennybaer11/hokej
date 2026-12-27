@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .pullfeeds import DEL_MONTHS, LEAGUES, S3, SWE, fetch, text, uk_rows
+from .pullfeeds import DEL_MONTHS, LEAGUES, S3, SWE, fetch, me_rows, text, uk_rows
 
 DAYS = 10
 PRAGUE = ZoneInfo("Europe/Prague")  # Germany, Austria, Denmark, Sweden and Czechia share its time
@@ -92,7 +92,12 @@ def _uk(season, days):
         yield _local(day, t, ZoneInfo("Europe/London")).astimezone(PRAGUE), home, away
 
 
-READ = {"fi": _fi, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
+def _me(season, days):
+    for _, _, day, t, home, away, _, _ in me_rows(season):
+        yield _local(day, t, ZoneInfo("Europe/Helsinki")).astimezone(PRAGUE), home, away
+
+
+READ = {"fi": _fi, "me": _me, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
         "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk}
 
 

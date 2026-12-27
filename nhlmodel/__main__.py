@@ -159,6 +159,9 @@ def cmd_teamgoals(a):
 
 
 def cmd_pulls(a):
+    if a.live:
+        from . import pulllive
+        return pulllive.run(publish=a.publish, leagues=a.league)
     from . import pulls
     pulls.run(a.league, fetch=not a.no_fetch, publish=a.publish, reparse=a.reparse)
 
@@ -231,11 +234,12 @@ def main(argv=None):
     p = sub.add_parser("telegram-test", help="send one test message to the Telegram chat")
     p.set_defaults(f=cmd_telegram_test)
     p = sub.add_parser("pulls", help="European leagues: who pulls the goalie when trailing by three")
-    p.add_argument("--league", action="append", choices=["fi", "de", "ch", "at", "se", "sa", "dk", "cz", "uk"],
+    p.add_argument("--league", action="append", choices=["fi", "me", "de", "ch", "at", "se", "sa", "dk", "cz", "uk"],
                    help="only this league (repeatable; default: all)")
     p.add_argument("--no-fetch", action="store_true", help="only the reports already on disk")
     p.add_argument("--reparse", action="store_true", help="read the saved reports again (after a change of the readers)")
     p.add_argument("--publish", action="store_true", help="also copy the result to betken.cz's database")
+    p.add_argument("--live", action="store_true", help="keep reading the games being played now (Ctrl+C ends it)")
     p.set_defaults(f=cmd_pulls)
     p = sub.add_parser("backtest", help="walk-forward backtest")
     p.add_argument("--start", required=True)

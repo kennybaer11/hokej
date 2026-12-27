@@ -152,7 +152,7 @@ from `C:\Users\kenny\posession\scraper\.env` (`nhlmodel/config.py`). This reposi
 ## Goalie pulls at three down (Europe)
 
 Which teams empty the net when they trail by three, when, on a power play or not, and who scores next.
-Separate from the points model. Leagues: Liiga, DEL, National League, ICE Hockey League (Austria), SHL,
+Separate from the points model. Leagues: Liiga, Mestis, DEL, National League, ICE Hockey League (Austria), SHL,
 HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga, UK Elite League (no Challenge
 Cup, no two-game quarter-finals). Only this season counts, until the end of October last season as well. The Alps
 Hockey League is not covered: its data service only accepts the league's own site.
@@ -161,11 +161,13 @@ Hockey League is not covered: its data service only accepts the league's own sit
 py -m nhlmodel pulls                         # read the new games, print the table per league
 py -m nhlmodel pulls --publish               # the same, and replace the tables behind betken.cz/hockey/pulls
 py -m nhlmodel pulls --no-fetch --reparse    # work everything out again from the saved reports
+py -m nhlmodel pulls --live --publish        # keep reading the games being played now (the watcher does this itself)
 ```
 
 The watcher on the laptop does the `--publish` run once a day (the server backup does not). What counts as a
 situation and how the chance for the next game is worked out is described at the top of `nhlmodel/pulls.py`.
 
+- `pulllive.py` reads the same sources while a game is on, for the "playing now" box (`hockey.pull_live`, one row).
 - `pullfeeds.py` reads the official game reports (`data/pulls/`). Czechia publishes only each goalie's minutes, so
   the time is worked out from them, the goals, the penalties and the commentary; `approx` marks an estimate.
   The Danish report leaves out roughly one pull in six.

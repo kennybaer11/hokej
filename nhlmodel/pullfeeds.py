@@ -8,6 +8,7 @@ the final score (such a game is left out of the study). `approx` marks a pull wh
 
 | League        | Source                                | Goalie out / in           | Coach          |
 | Liiga         | liiga.fi JSON                         | empty-net from / to       | pullcoach.py   |
+| Mestis        | mestis.fi play-by-play                | "Goalie pulled" / "in"    | pullcoach.py   |
 | DEL           | penny-del.org play-by-play            | "aus dem Tor" / "ins Tor" | pullcoach.py   |
 | National L.   | nationalleague.ch JSON                | out / in                  | in the report  |
 | ICE (Austria) | JSON behind ice.hockey's game centre  | off / on                  | in the report  |
@@ -310,8 +311,8 @@ def se(g, raw):
     rows = [[text(c) for c in re.findall(r"<td[^>]*>(.*?)(?=<td|</tr>)", r + "</tr>", re.S)]
             for r in re.split(r"<tr[^>]*>", raw[0])]
     start = next((i for i, r in enumerate(re.split(r"<tr[^>]*>", raw[0])) if "Goalkeeper Summary" in r), 0)
-    codes = []
-    for r in rows[start:]:  # the goalie summary lists the home goalies first
+    codes = list(g.get("codes", []))  # given while the game is on (pulllive.py): there is no summary yet
+    for r in [] if codes else rows[start:]:  # the goalie summary lists the home goalies first
         c = next((x for x in r if re.fullmatch(r"[A-ZÅÄÖa-z0-9]{2,5}", x)), None)
         if c and any("%" in x for x in r) and c not in codes:
             codes.append(c)
@@ -541,8 +542,68 @@ def uk(g, raw):
                 [text(w[1]) if w else None for w in who], end)
 
 
+# ---- Finland, second league ----------------------------------------------------------------------
+def me_rows(season):
+    """The schedule: (stage, id, day, hh:mm in Finland, home, away, score or None, 'JA' overtime / 'VL' shoot-out / '')."""
+    for stage in ("runkosarja", "playoffs"):
+        page = fetch(f"https://mestis.fi/fi/ottelut/{season}-{season + 1}/{stage}/") or ""
+        for r in re.findall(r"<tr[^>]*data-time.*?</tr>", page, re.S):
+            m = re.search(rf'data-time="(\d{{4}})(\d\d)(\d\d)".*?/{stage}/(\d+)/">(.*?)</a>', r, re.S)
+            t, s = re.search(r">\s*(\d\d:\d\d)\s*<", r), re.search(r"<td>\s*(\d+) (?:&mdash;|—) (\d+)\s*</td>\s*<td>\s*(\w*)", r)
+            if m and t and " - " in text(m[5]):
+                yield (stage, m[4], f"{m[1]}-{m[2]}-{m[3]}", t[1], *text(m[5]).split(" - ", 1),
+                       [int(s[1]), int(s[2])] if s else None, s[3] if s else "")
+
+
+def me_url(season, stage, i):
+    return f"https://mestis.fi/en/ottelut/{season}-{season + 1}/{stage}/{i}/seuranta/"
+
+
+def me_list(season):
+    # a score on the day itself may be of a game still on
+    return [{"id": i, "date": d, "home": h, "away": a, "score": sc, "so": extra == "VL", "urls": [me_url(season, stage, i)]}
+            for stage, i, d, _, h, a, sc, extra in me_rows(season) if sc and d < f"{date.today()}"]
+
+
+def me_events(raw):
+    """[(second, side, text)] of the play-by-play, oldest first."""
+    out = []
+    for r in re.findall(r"<tr.*?</tr>", raw, re.S):
+        m = re.search(r'<td class="home">(.*?)</td>\s*<td class="time">\s*<i>\s*(\d+:\d\d)\s*</i>\s*</td>\s*<td class="away">(.*?)</td>', r, re.S)
+        if m:
+            h, a = text(m[1]), text(m[3])
+            out += [(sec(m[2]), s, x) for s, x in (("h", h), ("a", a)) if x]
+    return out
+
+
+def me(g, raw):
+    goals, ev, pens, prev = [], {"h": [], "a": []}, [], [0, 0]
+    for t, s, x in me_events(raw[0]):
+        if x.startswith("Goalie"):
+            ev[s].append((t, "out" if x.startswith("Goalie pulled") else "in"))
+        elif (m := re.search(r"\(\d+\) (\d+)-(\d+)\b", x)):
+            sc = [int(m[1]), int(m[2])]
+            if sum(sc) == sum(prev) + 1:
+                goals.append((t, s))
+                prev = sc
+        elif (m := re.match(r"(.*?) ?(\d+)(?:\+(\d+))? min\b", x)):
+            pens.append((s, t, int(m[2]) + (int(m[3]) if m[3] == "2" else 0), m[1]))
+    end = max([3600] + [t for t, *_ in me_events(raw[0])])
+    empty = {s: stints(ev[s], end) for s in "ha"}
+    # after the game the goalie summary has the corrected times, "(out: 57:34-57:38, 57:53-58:48)"; the play-by-play
+    # sometimes notes a pull only when the goal falls
+    summary = re.search(r">Goalies</td>.*?(?=class=\"period\")", raw[0], re.S)
+    if summary and re.search(r'class="head [^"]*finished', raw[0]):
+        for s, side in (("h", "home"), ("a", "away")):
+            cells = " ".join(map(text, re.findall(rf'<td class="{side}">(.*?)</td>', summary[0], re.S)))
+            spells = [[sec(x), sec(y)] for x, y in re.findall(r"(\d+:\d\d) ?- ?(\d+:\d\d)", " ".join(re.findall(r"\(out: ([^)]*)\)", cells)))]
+            empty[s] = sorted(x for x in spells if x[1] > x[0]) or empty[s]
+    return game(g, goals, empty, penalties(pens, goals), end=end)
+
+
 LEAGUES = {
     "fi": ("Liiga", "Finland", fi_list, fi),
+    "me": ("Mestis", "Finland", me_list, me),
     "de": ("DEL", "Germany", de_list, de),
     "ch": ("National League", "Switzerland", ch_list, ch),
     "at": ("ICE Hockey League", "Austria", lambda s: _hz_list("icehl.hokejovyzapis.cz", s), hz),

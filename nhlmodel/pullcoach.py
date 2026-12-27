@@ -1,9 +1,10 @@
 """Head coaches for the goalie-pull study: who was behind the bench in each game.
 
 Austria, Czechia, Denmark, Sweden and Switzerland name the coach in the game report; those names only need
-tidying (typos, "Surname First", "R. Reichel"). Finland and Germany do not, so their coaches come from
+tidying (typos, "Surname First", "R. Reichel"). Finland (both leagues) and Germany do not, so their coaches come from
 SEED (checked by hand, 26 Dec 2026) plus a daily look at:
   Finland  the coach column of Wikipedia's season article, where a change carries the date of its source
+  Mestis   the same column of the Finnish Wikipedia; a change without a date is dated to the day it was seen
   Germany  the "Trainer" on each club page of penny-del.org; a change is dated to the day it was seen
 What the daily look finds is kept in data/pulls/coaches.json.
 """
@@ -42,6 +43,18 @@ SEED = {
         "Tappara": [("2025-08-01", "Rikard Grönborg"), ("2026-08-01", "Kari Jalonen"),
                     ("2026-10-19", "Fredrik Norrena"), ("2026-11-24", "Jukka Rautakorpi")],
     },
+    "me": {
+        "Hermes": [("2025-08-01", "Anders Eriksén"), ("2025-11-24", "Simo Karjalainen")],
+        "IPK": [("2025-08-01", "Marko Tuomainen")],
+        "Jokerit": [("2025-08-01", "Tomek Valtonen")],
+        "JoKP": [("2025-08-01", "Juha-Matti Kemppainen"), ("2026-08-01", "Risto Dufva")],
+        "Ketterä": [("2025-08-01", "Janne Tuunanen"), ("2026-02-09", "Teemu Asikainen"), ("2026-08-01", "Joni Petrell")],
+        "KeuPa HT": [("2025-08-01", "Niko Raiskio"), ("2026-02-03", "Janne Jokila")],
+        "K-Vantaa": [("2025-08-01", "Jani Manninen"), ("2026-08-01", "Mikko Heiskanen")],
+        "Pyry": [("2025-08-01", "Toni Rautakorpi")],
+        "RoKi": [("2025-08-01", "Mikko Sirento-Manninen")],
+        "TUTO Hockey": [("2025-08-01", "Samuli Marjeta")],
+    },
     "de": {
         "Adler Mannheim": [("2025-08-01", "Dallas Eakins")],
         "Augsburger Panther": [("2025-08-01", "Bill Peters")],
@@ -64,6 +77,8 @@ SEED = {
     },
 }
 WIKI_NAME = {"Kiekko-Espoo": "K-Espoo"}
+MESTIS = "https://fi.wikipedia.org/w/index.php?action=raw&title=Mestis-kausi_{a}%E2%80%93{b}"
+MESTIS_NAME = {"Kiekko-Vantaa": "K-Vantaa", "Tuto": "TUTO Hockey", "Kiekko-Pojat": "JoKP", "Pyry Hockey": "Pyry"}
 
 
 ALIAS = {"Stewart Mike": "Mike Stewart", "m.ojanen": "Marko Ojanen",
@@ -182,6 +197,25 @@ def _liiga(season):
     return out
 
 
+def _mestis(season):
+    """team -> its last named head coach and the day he took over, None when the page gives no day."""
+    page = fetch(MESTIS.format(a=season, b=season + 1)) or ""
+    out = {}
+    for row in page.split("Päävalmentaja", 1)[-1].split("\n|}", 1)[0].split("\n|-")[1:]:
+        cells = [c for c in row.split("\n|") if c.strip()]
+        team = re.search(r"\[\[(?:[^\]|]*\|)?([^\]]+)\]\]", cells[0]) if len(cells) >= 8 else None
+        if not team:
+            continue
+        # <s>[[old]]</s> <small>24.11.2025</small><br />{{Suomen lippu}} [[new]]   or   {{LajiteltavaNimi|First|Last}}
+        old, _, last = cells[-2].rpartition("<br")
+        who = re.search(r"\{\{LajiteltavaNimi\|([^|}]+)\|([^|}]+)", last) or re.search(r"\[\[(?:[^\]|]*\|)?([^\]]+)\]\]", last)
+        day = re.findall(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", old)
+        if who and "<s>" not in last:
+            out[MESTIS_NAME.get(team[1], team[1])] = (" ".join(who.groups()).strip(),
+                                                      "%s-%02d-%02d" % (day[-1][2], int(day[-1][1]), int(day[-1][0])) if day else None)
+    return out
+
+
 def _del():
     out = {}
     teams = {t: re.sub(r"[^a-z]+", "-", t.lower().replace("ä", "ae").replace("ö", "oe").replace("ü", "ue"))
@@ -197,7 +231,7 @@ def _del():
 
 
 def refresh(season, log=print):
-    """Look for new coaches in Finland and Germany. Never raises."""
+    """Look for new coaches in Finland (both leagues) and Germany. Never raises."""
     st = _load()
     try:
         cur = history("fi")
@@ -209,6 +243,15 @@ def refresh(season, log=print):
                     log(f"coach: {t} {c} since {d}")
     except Exception as e:
         log(f"coaches Finland: {e.__class__.__name__}: {str(e)[:120]}")
+    try:
+        cur = history("me")
+        for t, (c, day) in _mestis(season).items():
+            now = on_day(cur.get(t), "9999")
+            if not now or not _same(c, now):
+                st.setdefault("me", {}).setdefault(t, []).append([day or f"{date.today()}", c])
+                log(f"coach: {t} {c} (was {now})")
+    except Exception as e:
+        log(f"coaches Mestis: {e.__class__.__name__}: {str(e)[:120]}")
     try:
         cur = history("de")
         for t, c in _del().items():
