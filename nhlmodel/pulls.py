@@ -8,7 +8,8 @@ When nobody was pulled, the deficit must have been there by 57:00 (LATEST): with
 coach hardly had the chance. A pull always counts.
 Only this season counts; until the end of October last season is added, because there is too little yet (in_use).
   pulled    the net was emptied while three down. Not counted: a delayed penalty (the goalie leaves for an extra
-            skater until the whistle: a short spell that ends with a penalty on the opponent).
+            skater until the whistle: a short spell that ends with a penalty on the opponent, or with a goal within
+            seconds, unless a power play was on already or he left again soon after that goal).
   how       pp   the opponent had more men in the box when the goalie left
             ev   even strength, sh  shorthanded
   after     every goal from the first pull to the final whistle, with the net empty or not; `first` says who
@@ -59,6 +60,12 @@ def _strength(pens, side, t):
 
 
 def _delayed(g, side, a, b):
+    """Did the goalie leave only for an extra skater while a penalty on the opponent was coming? That is no comeback."""
+    if _strength(g["pens"], side, a) == "pp":
+        return False  # a power play was on already: he left for six against four
+    again = any(b < x <= b + 180 and y - x > 12 and _margin(g["goals"], side, x) > 0 for x, y in g["empty"][side])
+    if again and any(s == side and abs(t - b) <= 1 for t, s in g["goals"]):
+        return False  # they scored and he left again soon after: they were chasing the game
     if b - a <= 12 and any(s == side and abs(t - b) <= 1 for t, s in g["goals"]):
         return True  # they scored within seconds: the coming penalty was wiped out and is not in the report
     return b - a <= 40 and any(s != side and abs(x - b) <= 2 for s, x, _ in g["pens"])

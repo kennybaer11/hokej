@@ -3,7 +3,8 @@
 Same sources and readers as pullfeeds.py, asked while the game is on. One round gives a list of
   {league, id, start, home, away, h, a, phase, period, clock, approx, net, pulls, since, seen}
   phase   play | break | ot | so | end        clock    seconds of play; approx = estimated, see _estimate
-  net     'h' / 'a' when that team's net is empty now, with net_at; None when both goalies are in
+  net     'h' / 'a' when that team trails and its net is empty now, with net_at; None otherwise
+  maybe   it may still be only a delayed penalty: out for 40 seconds at most, before 57:00, no power play
   pulls   {h: [[from, to]], a: ...} empty nets of the third period so far      since   second of the last goal
 Only a game near a three-goal deficit late on is asked often (FAST), the others every SLOW seconds.
 Liiga and the DEL need no coach here; the chances are added by the site from hockey.pull_team.
@@ -19,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import config, pullgames
 from .pullfeeds import LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, fetch, me_events, me_rows, me_url, sec, text, uk_rows
-from .pulls import MAX_EMPTY
+from .pulls import MAX_EMPTY, _delayed, _margin, _strength
 
 OUT = ROOT / "live.json"
 PRAGUE = pullgames.PRAGUE
@@ -274,18 +275,24 @@ def state(lg, g, raw, mem, now=None):
         phase = "ot"
     if phase == "break" and clock >= 3600 and h != a:
         phase = "end"  # nothing more can follow, the source just has not closed the game yet
-    pulls, net, net_at = {"h": [], "a": []}, None, None
+    pulls, net, net_at, maybe = {"h": [], "a": []}, None, None, False
+    p = {"pens": [], **p}
     for side in "ha":
         for x, y in p["empty"][side]:
             on = y >= p["end"] and phase == "play"  # nobody came back in so far; a spell up to 60:00 is over in overtime
             y = min(y, clock) if on or y >= p["end"] else y
-            if x >= 2400 and y - x <= MAX_EMPTY:
-                pulls[side].append([x, max(x, y)])
-                if on:
-                    net, net_at = side, x
+            if x < 2400 or y - x > MAX_EMPTY or _margin(goals, side, x) <= 0:
+                continue  # a team that does not trail only waits for a penalty on the opponent
+            if on:
+                net, net_at = side, x
+                # so may a trailing one: nobody can tell until the whistle
+                maybe = y - x <= 40 and x < 3420 and _strength(p["pens"], side, x) != "pp"
+            elif _delayed(p, side, x, y):
+                continue
+            pulls[side].append([x, max(x, y)])
     return {"league": lg, "id": g["id"], "start": g["start"], "home": g["home"], "away": g["away"], "h": h, "a": a,
             "phase": phase, "period": min(4, clock // 1200 + (phase not in ("break", "end"))) or 1, "clock": clock, "approx": approx,
-            "net": net, "net_at": net_at, "net_approx": lg == "cz", "pulls": pulls,
+            "net": net, "net_at": net_at, "maybe": maybe, "net_approx": lg == "cz", "pulls": pulls,
             "since": max((t for t, _ in goals), default=None), "goals": len(goals), "seen": int(now)}
 
 
