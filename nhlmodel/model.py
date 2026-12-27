@@ -112,6 +112,8 @@ class Model:
         self.p = defaultdict(lambda: defaultdict(float))
         self.t = defaultdict(lambda: defaultdict(float))
         self.info = {}
+        self.season = defaultdict(lambda: [0, 0])  # this season only: [games played, games with a point]
+        season_start = f"{int(ref[:4]) - (ref[5:7] < '09')}-09-01"
         slot = defaultdict(lambda: [0.0, 0])
         tslot = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))  # team -> key -> [w*share, w]
 
@@ -136,6 +138,9 @@ class Model:
                 S["w"] += w
                 S["wt"] += wt
                 S["n"] += 1
+                if g["date"] >= season_start:
+                    self.season[pid][0] += 1
+                    self.season[pid][1] += r["pts"] >= 1
                 for k in FIELDS:
                     S[k] += w * r[k]
                 S["ev_sec_t"] += wt * r["ev_sec"]

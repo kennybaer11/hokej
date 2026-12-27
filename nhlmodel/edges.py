@@ -128,6 +128,7 @@ def evaluate(model, proj_rows, offer_map, teams, anchors=None):
                     "model_p": f if f is not None else p, "anchor": anchor if f is not None else None,
                     "market_p": (mkt if side == "over" else 1 - mkt) if mkt is not None else None,
                     "book": best["book"], "price": best[side],
+                    "season": tuple(getattr(model, "season", {}).get(pid, (0, 0))),
                     "quotes": [(d["book"], d[side]) for d in quotes],
                     "ev": (f if f is not None else p) * best[side] - 1,
                     "n_books": len(quotes), "role_diff": r["lines"]["p1"] - r["base"]["p1"],
@@ -178,7 +179,9 @@ def format_rows(rows, min_ev=None, limit=None):
                      f"{r['side'] + ' ' + str(r['point']):10} {r['model_p']:6.3f} {r.get('model_raw', r['model_p']):6.3f} "
                      f"{mkt:>6} {r['price']:6.2f} "
                      f"{american(1 / r['price']) if r['price'] > 1 else '':>+5} {r['book'][:12]:12} "
-                     f"{r['ev']:+6.1%} {r['role_diff']:+6.3f}" + ("  PICK" if is_pick(r, MIN_EV) else "")
+                     f"{r['ev']:+6.1%} {r['role_diff']:+6.3f}" + ("  PICK" if is_pick(r, MIN_EV) else
+                                                           f"  (a point in only {r['season'][1]} of {r['season'][0]} games)"
+                                                           if r["ev"] >= MIN_EV and weak_record(r) else "")
                      + ("  (no market anchor)" if not r.get("anchor") else ""))
     return "\n".join(lines)
 
@@ -209,13 +212,29 @@ def demoted(r):
     return (lines_down >= 2 or off_pp1) and toi_lost >= DEMOTION_TOI
 
 
+MIN_OWN, OWN_GAMES = 0.5, 10
+
+
+def weak_record(r):
+    """True for an over when the player's own season (from OWN_GAMES games) gives him less than half the chance the
+    price needs. The fair chance starts from the bookmakers' price, so a price too generous to a player who hardly ever
+    scores becomes a pick. 27 Dec 2026: such overs went 0 of 6 (Willander 4 of 35 games with a point at 3.65, Danielson
+    2 of 22 at 4.50), and 100 priced players like that scored 18% against the market's 22% - a hint, not proof. Low
+    scorers in general are priced about right, so nothing wider than this."""
+    n, k = r.get("season") or (0, 0)
+    if r["side"] != "over" or n < OWN_GAMES:
+        return False
+    own = p_over(-math.log(1 - min(k / n, 0.99)), r["point"])
+    return own * r["price"] < MIN_OWN
+
+
 def is_pick(r, min_ev=MIN_EV, min_role=MIN_ROLE):
     """+EV at the market-anchored fair chance *and* the player's role moved the bet's way.
     The fair chance is the market's own (before the news) moved by the lineup effect alone, so
     the edge can only come from a price that has not caught up with the line change - the old
     'line change must explain the gap' check is built in. A row with no market anchor is never a
     pick (the model's own level is not trusted: see the module doc)."""
-    if not r.get("anchor"):
+    if not r.get("anchor") or weak_record(r):
         return False
     role = r["role_diff"] if r["side"] == "over" else -r["role_diff"]
     if r["ev"] < min_ev or role < min_role:
