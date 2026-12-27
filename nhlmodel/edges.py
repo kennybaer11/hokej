@@ -248,19 +248,26 @@ BIG_EV = 0.12  # above this edge a pick also needs a second bookmaker to agree (
 # 22 Dec 2026: overs with EV 12%+ went 2 of 10, -3.5u (expected 3.6 wins); 5-8% went 11 of 22, +6.3u. A gap that big
 # is usually the model missing something (scratch, wrong report, injury) or one stale price, not a real edge.
 CONFIRM_EV = 0.05
+# Chance and SazkaBet share one source for player points (26-27 Dec 2026: 1201 of 1206 players with the same Chance
+# price also had the same SazkaBet price, about 1.6% lower, and they move together), so neither confirms the other.
+SAME_SOURCE = {"sazka": "chance"}
+
+
+def source(book):
+    return SAME_SOURCE.get(book, book)
 
 
 def confirmed(r, others):
-    """True when r needs no confirmation (EV below BIG_EV) or another bookmaker also shows >= CONFIRM_EV at the
-    same fair chance. others: {book: offer_map} of saved prices (books.latest_offers); the row's own quotes count
+    """True when r needs no confirmation (EV below BIG_EV) or another bookmaker (see source) also shows >= CONFIRM_EV
+    at the same fair chance. others: {book: offer_map} of saved prices (books.latest_offers); the row's own quotes count
     too (the books read together with it). Returns (ok, note)."""
     if r["ev"] < BIG_EV:
         return True, ""
     from .books import name_key
-    prices = [(b, p) for b, p in r.get("quotes", []) if b != r["book"]]
+    prices = [(b, p) for b, p in r.get("quotes", []) if source(b) != source(r["book"])]
     key = name_key(r["player"])
     for book, offers in others.items():
-        if book == r["book"]:
+        if source(book) == source(r["book"]):
             continue
         for name, lines in offers.items():
             if name_key(name) == key:
