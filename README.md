@@ -152,6 +152,9 @@ from `C:\Users\kenny\posession\scraper\.env` (`nhlmodel/config.py`). This reposi
 ## Goalie pulls at three down (Europe)
 
 Which teams empty the net when they trail by three, when, on a power play or not, and who scores next.
+The Spengler Cup (`sp`, spenglercup.ch) is only in the fixtures and the live box: it does not report goalies, its teams keep
+the figures of their own league.
+
 Separate from the points model. Leagues: Liiga, Mestis, DEL, National League, ICE Hockey League (Austria), SHL,
 HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga, UK Elite League (no Challenge
 Cup, no two-game quarter-finals). Only this season counts, until the end of October last season as well. The Alps

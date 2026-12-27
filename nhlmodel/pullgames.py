@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .pullfeeds import DEL_MONTHS, LEAGUES, S3, SWE, fetch, me_rows, text, uk_rows
+from .pullfeeds import DEL_MONTHS, S3, SWE, fetch, me_rows, text, uk_rows
 
 DAYS = 10
 PRAGUE = ZoneInfo("Europe/Prague")  # Germany, Austria, Denmark, Sweden and Czechia share its time
@@ -97,8 +97,36 @@ def _me(season, days):
         yield _local(day, t, ZoneInfo("Europe/Helsinki")).astimezone(PRAGUE), home, away
 
 
+# ---- the Spengler Cup (26-31 December in Davos): goals and penalties, but no word on goalies, so no pull statistics
+CUP = "https://www.spenglercup.ch/de"
+CUP_TEAMS = {"Ilves Tampere": "Ilves"}  # the others are spelled as in their league
+
+
+def cup_data(page):
+    """The text of the data inside a page of spenglercup.ch."""
+    return "".join(json.loads(f'"{x}"') for x in re.findall(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', page or ""))
+
+
+def cup_games():
+    """[(id, start, home, away, address)]; the finals once their teams are known."""
+    out, data = {}, cup_data(fetch(f"{CUP}/das-turnier/spiele-tabellen"))
+    for m in re.finditer(r'\{"bundle":"game"', data):
+        g = json.JSONDecoder().raw_decode(data, m.start())[0]
+        teams = [(g[k] or {}).get("name") or "" for k in ("teamhome", "teamaway")]
+        if all(teams) and not any(re.search(r"\bGroup\b|\b(Winner|Loser) Game\b", t) for t in teams):
+            start = datetime.fromisoformat(g["time"] + "+00:00").astimezone(PRAGUE)
+            out[g["game_id"]] = (g["game_id"], start, *(CUP_TEAMS.get(t, t) for t in teams), CUP + g["path"])
+    return list(out.values())
+
+
+def _sp(season, days):
+    if any(d.month == 12 and d.day >= 26 for d in days):
+        for _, start, home, away, _ in cup_games():
+            yield start, home, away
+
+
 READ = {"fi": _fi, "me": _me, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
-        "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk}
+        "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "sp": _sp}
 
 
 def fixtures(league):
@@ -115,5 +143,5 @@ def read_all(log=print):
         except Exception as e:
             log(f"fixtures {lg}: {e.__class__.__name__}: {str(e)[:120]}")
             return lg, None
-    with ThreadPoolExecutor(len(LEAGUES)) as ex:
-        return {lg: g for lg, g in ex.map(one, LEAGUES) if g is not None}
+    with ThreadPoolExecutor(len(READ)) as ex:
+        return {lg: g for lg, g in ex.map(one, READ) if g is not None}

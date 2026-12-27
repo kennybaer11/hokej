@@ -107,8 +107,14 @@ def _me(season, day):
             yield i, pullgames._local(d, t, pullgames.ZoneInfo("Europe/Helsinki")).astimezone(PRAGUE), home, away, {}, [me_url(season, stage, i)]
 
 
+def _sp(season, day):
+    if day.month == 12 and day.day >= 26:
+        for i, start, home, away, url in pullgames.cup_games():
+            yield i, start, home, away, {}, [url]
+
+
 GAMES = {"fi": _fi, "me": _me, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
-         "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk}
+         "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "sp": _sp}
 
 
 # ---- where the game stands: {phase, clock, h, a} or None before the start; clock None = only the events tell ---------
@@ -233,8 +239,45 @@ def me_now(raw, g):
     return {"phase": phase, "clock": t, **({"h": int(head[2]), "a": int(head[3])} if head[2] else {})}
 
 
+CUP_PHASE = {"one_third": ("play", 1), "break_one": ("break", 1), "two_third": ("play", 2), "break_two": ("break", 2),
+             "three_third": ("play", 3), "break_three": ("break", 3), "overtime": ("ot", 4), "penalty": ("so", 4),
+             "end": ("end", 3), "end_overtime": ("end", 4), "end_penalty": ("end", 4)}
+
+
+def _cup_game(raw):
+    data = pullgames.cup_data(raw[0])
+    for m in re.finditer(r'"game":(?=\{)', data):
+        j = json.JSONDecoder().raw_decode(data, m.end())[0]
+        if j.get("bundle") == "game" and "scorehome" in j:
+            return {"ticker": [], **j}
+    raise ValueError("no game on the page")
+
+
+def _cup_sec(t):
+    return int(t[:-2] or 0) * 60 + int(t[-2:])
+
+
+def sp_now(raw, g):
+    j = _cup_game(raw)
+    if j["status"] not in CUP_PHASE:
+        return None
+    phase, period = CUP_PHASE[j["status"]]
+    times = [_cup_sec(x["time"]) for x in j["ticker"] or []]
+    return {"phase": phase, "period": period, "clock": 1200 * period if phase == "break" else None,
+            "last": max(times + [1200 * (period - 1)]), "h": int(j["scorehome"] or 0), "a": int(j["scoreaway"] or 0)}
+
+
+def sp_parsed(raw, g):
+    """Goals and penalties in the form of pullfeeds.game(); the cup does not report goalies."""
+    j = _cup_game(raw)
+    side = {str((j[k] or {}).get("team_id")): s for k, s in (("teamhome", "h"), ("teamaway", "a"))}
+    tick = [x for x in j["ticker"] or [] if str(x["team_id"]) in side]
+    return {"goals": sorted((_cup_sec(x["time"]), side[str(x["team_id"])]) for x in tick if x["type"] == "goal"),
+            "pens": [], "empty": {"h": [], "a": []}, "end": 3600}
+
+
 NOW = {"fi": fi_now, "me": me_now, "de": de_now, "ch": ch_now, "at": hz_now, "dk": hz_now, "se": se_now, "sa": se_now, "cz": cz_now,
-       "uk": uk_now}
+       "uk": uk_now, "sp": sp_now}
 
 
 def _estimate(mem, last, period, now):
@@ -257,7 +300,7 @@ def state(lg, g, raw, mem, now=None):
             "score": [0, 0], **g["extra"]}
     if lg in ("se", "sa") and (m := re.search(r"<title>\s*(\S+?)\s+-\s+(\S+)", raw[0])):
         stub["codes"] = [m[1], m[2]]
-    p = cz_parsed(raw, g) if lg == "cz" else LEAGUES[lg][3](stub, raw)
+    p = {"cz": cz_parsed, "sp": sp_parsed}[lg](raw, g) if lg in ("cz", "sp") else LEAGUES[lg][3](stub, raw)
     goals = [x for x in p["goals"]]
     h, a = s.get("h"), s.get("a")
     if h is None:
@@ -313,7 +356,7 @@ def hot(s):
 
 class Live:
     def __init__(self, log=print, leagues=None):
-        self.log, self.leagues = log, leagues or list(LEAGUES)
+        self.log, self.leagues = log, leagues or list(GAMES)
         self.games, self.next, self.mem, self.ended, self.now, self.failed = {}, {}, {}, {}, {}, {}
         self.index_at = {}
         self.starts = {}
@@ -366,7 +409,7 @@ class Live:
             s = self.now.get(k)
             self.next[k] = now + SLOW
             return
-        self.next[k] = now + (FAST if s and hot(s) else SLOW)
+        self.next[k] = now + (FAST if s and hot(s) and k[0] != "sp" else SLOW)  # a page of the cup weighs 1 MB
         if s:
             was = self.now.get(k)
             if s["phase"] == "end":

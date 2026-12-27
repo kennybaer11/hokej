@@ -234,7 +234,7 @@ def main(argv=None):
     p = sub.add_parser("telegram-test", help="send one test message to the Telegram chat")
     p.set_defaults(f=cmd_telegram_test)
     p = sub.add_parser("pulls", help="European leagues: who pulls the goalie when trailing by three")
-    p.add_argument("--league", action="append", choices=["fi", "me", "de", "ch", "at", "se", "sa", "dk", "cz", "uk"],
+    p.add_argument("--league", action="append", choices=["fi", "me", "de", "ch", "at", "se", "sa", "dk", "cz", "uk", "sp"],
                    help="only this league (repeatable; default: all)")
     p.add_argument("--no-fetch", action="store_true", help="only the reports already on disk")
     p.add_argument("--reparse", action="store_true", help="read the saved reports again (after a change of the readers)")
