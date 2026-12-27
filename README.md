@@ -153,8 +153,9 @@ from `C:\Users\kenny\posession\scraper\.env` (`nhlmodel/config.py`). This reposi
 
 Which teams empty the net when they trail by three, when, on a power play or not, and who scores next.
 Separate from the points model. Leagues: Liiga, DEL, National League, ICE Hockey League (Austria), SHL,
-HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga. Only this season counts, until the end of October last season as well. The Alps Hockey League is not covered: its data
-service only accepts the league's own site.
+HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga, UK Elite League (no Challenge
+Cup, no two-game quarter-finals). Only this season counts, until the end of October last season as well. The Alps
+Hockey League is not covered: its data service only accepts the league's own site.
 
 ```powershell
 py -m nhlmodel pulls                         # read the new games, print the table per league

@@ -1,4 +1,4 @@
-"""Fixtures of the seven European leagues, for the "today" list on betken.cz/hockey/pulls.
+"""Fixtures of the European leagues, for the "today" list on betken.cz/hockey/pulls.
 
 fixtures(league) -> [(start as an aware datetime, home, away)] from today to DAYS ahead, games already
 played today included. Team names are spelled as in the game reports (pullfeeds.py).
@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .pullfeeds import DEL_MONTHS, LEAGUES, S3, SWE, fetch, text
+from .pullfeeds import DEL_MONTHS, LEAGUES, S3, SWE, fetch, text, uk_rows
 
 DAYS = 10
 PRAGUE = ZoneInfo("Europe/Prague")  # Germany, Austria, Denmark, Sweden and Czechia share its time
@@ -19,8 +19,8 @@ def _season(d):
     return d.year if d.month >= 8 else d.year - 1
 
 
-def _local(day, hhmm):
-    return datetime.fromisoformat(f"{day} {hhmm}").replace(tzinfo=PRAGUE)
+def _local(day, hhmm, zone=PRAGUE):
+    return datetime.fromisoformat(f"{day} {hhmm}").replace(tzinfo=zone)
 
 
 def _utc(s):
@@ -87,8 +87,13 @@ def _cz(season, days):
                 yield _local(d, g["time"].zfill(5)), g["home"]["short_name"], g["visitor"]["short_name"]
 
 
+def _uk(season, days):
+    for day, t, _, home, _, _, away, _ in uk_rows(season):  # the site gives British time
+        yield _local(day, t, ZoneInfo("Europe/London")).astimezone(PRAGUE), home, away
+
+
 READ = {"fi": _fi, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
-        "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz}
+        "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk}
 
 
 def fixtures(league):

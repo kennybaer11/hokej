@@ -14,6 +14,7 @@ the final score (such a game is left out of the study). `approx` marks a pull wh
 | SHL           | stats.swehockey.se                    | GK Out / GK In            | lineup page    |
 | HockeyAllsv.  | the same                              | the same                  | lineup page    |
 | Metal Ligaen  | JSON behind metalligaen.dk            | off / on                  | in the report  |
+| Elite League  | eliteleague.co.uk events              | "Empty net" / "Incoming"  | lineup page    |
 | Extraliga     | hokej.cz box score + commentary       | goalie's ice time, see cz | in commentary  |
 """
 import gzip
@@ -481,6 +482,65 @@ def cz(g, raw):
     return game(g, goals, empty, penalties(pens, goals), coach, end if ot else 3600, approx)
 
 
+# ---- United Kingdom ------------------------------------------------------------------------------
+UK = "https://www.eliteleague.co.uk"
+
+
+def uk_rows(season):
+    """The league's schedule (no Challenge Cup): (day, hh:mm in Britain, stage, home, score or None, extra, away, path)."""
+    label = rf'id_season=(\d+)"[^>]*>[^<]*League {season}/{season + 1}'
+    out = []
+    for sid in dict.fromkeys(re.findall(label, fetch(f"{UK}/schedule") or "")):
+        page = fetch(f"{UK}/schedule?id_season={sid}&id_team=0&id_month=999") or ""
+        day = None
+        for part in re.split(r'(?=<h2 class="delta)|(?=<div class="row align-items-center pt-3)', page)[1:]:
+            if part.startswith("<h2"):
+                d = re.search(r"(\d\d)\.(\d\d)\.(\d{4})", text(part.split("</h2>")[0]))
+                day = f"{d[3]}-{d[2]}-{d[1]}" if d else None
+                continue
+            m = re.match(r"(\d\d:\d\d) (.*?) ?Details", text(part))
+            c = re.search(r'font-size-small">(.*?)</div>.*?font-secondary">(.*?)<div[^>]*>(.*?)</div>(.*?)</div>', part, re.S)
+            path = re.search(r'href="(/game/\d+-[^"/]+)', part)
+            if day and m and c and path:
+                stage, home, mid, away = map(text, c.groups())
+                sc = re.match(r"(\d+):(\d+)\s*(.*)", mid)
+                out.append((day, m[1], stage, home, [int(sc[1]), int(sc[2])] if sc else None, sc[3] if sc else "",
+                            away, path[1]))
+    return out
+
+
+def uk_list(season):
+    # the quarter-finals are two games on aggregate: three down on the night means something else there
+    return [{"id": re.search(r"\d+", path)[0], "date": day, "home": h, "away": a, "score": sc, "so": "SO" in extra,
+             "urls": [f"{UK}{path}/events", f"{UK}{path}/lineups"]}
+            for day, _, stage, h, sc, extra, a, path in uk_rows(season) if sc and "uarter" not in stage]
+
+
+def uk(g, raw):
+    side = {g["home"]: "h", g["away"]: "a"}
+    act = []
+    for r in raw[0].split('<div class="row no-gutters pt-3 pb-3 border-bottom')[1:]:
+        if (m := re.search(r'table__time[^>]*>\s*(\d+:\d\d)\s*<', r)):
+            act.append((sec(m[1]), text(r[m.end():])))
+    act.reverse()  # newest first on the page
+    goals, ev, pens, prev = [], {"h": [], "a": []}, [], [0, 0]
+    for t, d in act:
+        if (m := re.search(r"(Shootout )?Goal for team (.+?) (\d+):(\d+)\.", d)):
+            sc = [int(m[3]), int(m[4])]
+            if not m[1] and sum(sc) == sum(prev) + 1:
+                goals.append((t, side[m[2]]))
+                prev = sc
+        elif (m := re.search(r"Goalkeeper change for team (.+?) (Empty net|Incoming)", d)):
+            ev[side[m[1]]].append((t, "out" if m[2] == "Empty net" else "in"))
+        elif (m := re.search(r"([^>]+?), (\d+)-minute penalty\. (?:(#.+?)|Bench minor) called for", d)):
+            pens.append((side[m[1].strip()], t, int(m[2]), m[3]))
+    end = max([3600] + [t for t, _ in act])
+    box = raw[1].split(">Coaches<")[1].split("font-size-bigger")[0] if len(raw) > 1 and ">Coaches<" in (raw[1] or "") else ""
+    who = [re.search(rf'col-6 text-{x}">\s*<div[^>]*>(.*?)</div>', box, re.S) for x in ("right", "left")]
+    return game(g, goals, {s: stints(ev[s], end) for s in "ha"}, penalties(pens, goals),
+                [text(w[1]) if w else None for w in who], end)
+
+
 LEAGUES = {
     "fi": ("Liiga", "Finland", fi_list, fi),
     "de": ("DEL", "Germany", de_list, de),
@@ -490,6 +550,7 @@ LEAGUES = {
     "sa": ("HockeyAllsvenskan", "Sweden", lambda s: se_list(s, "sa"), se),
     "dk": ("Metal Ligaen", "Denmark", lambda s: _hz_list("den.hokejovyzapis.cz", s), hz),
     "cz": ("Extraliga", "Czechia", cz_list, cz),
+    "uk": ("Elite League", "United Kingdom", uk_list, uk),
 }
 
 
