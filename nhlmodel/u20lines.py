@@ -121,7 +121,7 @@ def parse_vm(title, body):
         x = re.match(r"extra\s*(\w*)\s*:\s*(.+)", t, re.I)
         if u:
             n = ["första", "andra", "tredje", "fjärde", "femte"].index(u[1].lower()) + 1
-            fw, _, backs = re.sub(r",?\s*\bback(?:ar|par)?\b\s*:?\s+", "|", u[2], count=1).partition("|")
+            fw, _, backs = re.sub(r",?\s*\bback(?:ar|par)?\b\s*:?\s+", "|", u[2], count=1, flags=re.I).partition("|")
             fw, backs = names(fw), names(backs)
             slots.update({w: f"F{n}" if len(fw) == 3 else "F5" for w in fw})
             slots.update({w: f"D{min(n, 4)}" for w in backs})

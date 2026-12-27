@@ -640,12 +640,43 @@ def scheduled(now):
 
 
 def new_state():
-    return {"full": datetime(2026, 1, 1, tzinfo=PRAGUE), "itr": {}, "flo": {}, "official": {}, "vm": {}, "results": {}, "bare": {}, "news": {}, "reread": set()}
+    return {"full": datetime(2026, 1, 1, tzinfo=PRAGUE), "itr": {}, "flo": {}, "official": {}, "vm": {}, "results": {}, "bare": {}, "news": {}, "reread": set(), "known": {}, "warned": set()}
 
 
 def near(g):
     """Minutes before the start from which a game is read every 5 minutes: Sweden's line-ups come 1-2 hours before."""
     return timedelta(minutes=150 if "SWE" in g["game"] else 80)
+
+
+def remembered(games, state, now):
+    """The games plus those seen earlier that the list has dropped though they have not started (27 Dec 2026:
+    the reader slept through the hour before LAT-CZE)."""
+    for g in games:
+        for k in [k for k, x in state["known"].items() if same(x["game"], g["game"]) and abs(x["start"] - g["start"]) < timedelta(hours=12)]:
+            del state["known"][k]  # moved or listed the other way round
+        state["known"][(g["game"], g["start"])] = g
+    state["known"] = {k: g for k, g in state["known"].items() if g["start"] > now}
+    return sorted(state["known"].values(), key=lambda g: g["start"])
+
+
+def no_official(g, sources, now):
+    """A warning when a game that should have an official line-up has none shortly before it starts, else None."""
+    left = g["start"] - now
+    for team, site, minutes in (("SWE", "vmhockey.se", 60), ("CZE", "hokej.cz", 30)):
+        if team in g["game"] and timedelta(0) < left < timedelta(minutes=minutes) and not any(o for _, o, _ in sources.get(team, [])):
+            return f"WARNING {g['game']}: no official line-up of {team} from {site} {left.seconds // 60} min before the start"
+    return None
+
+
+def pause(games, now, blocked):
+    """Seconds to the next round: 5 min when a game is near, otherwise longer but never past the moment one gets near."""
+    left = [(g["start"] - now, near(g)) for g in games if g["start"] > now]
+    if any(a < b for a, b in left):
+        return 300
+    if not left:  # nothing found: a failed list, or a day off
+        return 7200 if blocked else 900
+    usual = 900 if min(a for a, _ in left) < timedelta(hours=3) else 3600
+    return max(60, min(usual, min((a - b).total_seconds() for a, b in left) + 5))
 
 
 def one_round(bt, now, pp, state, fo):
@@ -669,6 +700,7 @@ def one_round(bt, now, pp, state, fo):
         if not isinstance(e, Blocked):
             log(f"betano league page failed: {e!r}")
         games = scheduled(now)
+    games = remembered(games or scheduled(now), state, now)
     upcoming = games
     if not full:
         games = [g for g in games if g["start"] - now < near(g)]
@@ -693,6 +725,10 @@ def one_round(bt, now, pp, state, fo):
         # the previews carry the local date in Alberta
         g["day"] = f"{g['start'].astimezone(ZoneInfo('America/Edmonton')):%Y-%m-%d}"
         sources = gather(g, state, now, full)
+        late = no_official(g, sources, now)
+        if late and (g["game"], g["start"]) not in state["warned"]:
+            state["warned"].add((g["game"], g["start"]))
+            log(late)
         lines = {t: u20lines.merge(v, SHARE, match) for t, v in sources.items()}
         projected = {t: u20lines.merge([x for x in v if not x[1]], SHARE, match) for t, v in sources.items()}
         save_lines(g["day"], g["game"], sources, lines, now)
@@ -759,11 +795,8 @@ def main():
             log(f"round failed: {e!r}")
         if "--once" in sys.argv:
             return
-        soon = min((g["start"] for g in games if g["start"] > now), default=None)
-        if any(timedelta(0) < g["start"] - now < near(g) for g in games):
-            time.sleep(300)
-            continue
-        time.sleep(900 if soon and soon - now < timedelta(hours=3) else 3600 if games or not bt.blocked else 7200)
+        games = games or [g for g in state["known"].values() if g["start"] > now]  # the round failed
+        time.sleep(pause(games, now, bt.blocked))
 
 
 if __name__ == "__main__":
