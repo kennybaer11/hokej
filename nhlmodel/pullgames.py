@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .pullfeeds import DEL_MONTHS, LEAGUES, S3, SHL, fetch, text
+from .pullfeeds import DEL_MONTHS, LEAGUES, S3, SWE, fetch, text
 
 DAYS = 10
 PRAGUE = ZoneInfo("Europe/Prague")  # Germany, Austria, Denmark, Sweden and Czechia share its time
@@ -63,18 +63,20 @@ def _hz(host):
     return read
 
 
-def _se(season, days):
-    for sid in SHL.get(season, []):
-        day = None
-        for r in re.findall(r"<tr>.*?(?=<tr>|</table>)",
-                            fetch(f"https://stats.swehockey.se/ScheduleAndResults/Schedule/{sid}") or "", re.S):
-            d = re.search(r">(\d{4}-\d\d-\d\d)<", r)
-            day = d[1] if d else day
-            t = re.search(r">\s*(\d\d:\d\d)\s*<", r)
-            teams = next((x for x in map(text, re.findall(r"<td[^>]*>(.*?)</td>", r, re.S))
-                          if " - " in x and not re.match(r"[\d(]", x)), None)
-            if day and t and teams:
-                yield _local(day, t[1]), *(x.strip() for x in teams.split(" - ", 1))
+def _se(league):
+    def read(season, days):
+        for sid in SWE[league].get(season, []):
+            day = None
+            for r in re.findall(r"<tr>.*?(?=<tr>|</table>)",
+                                fetch(f"https://stats.swehockey.se/ScheduleAndResults/Schedule/{sid}") or "", re.S):
+                d = re.search(r">(\d{4}-\d\d-\d\d)<", r)
+                day = d[1] if d else day
+                t = re.search(r">\s*(\d\d:\d\d)\s*<", r)
+                teams = next((x for x in map(text, re.findall(r"<td[^>]*>(.*?)</td>", r, re.S))
+                              if " - " in x and not re.match(r"[\d(]", x)), None)
+                if day and t and teams:
+                    yield _local(day, t[1]), *(x.strip() for x in teams.split(" - ", 1))
+    return read
 
 
 def _cz(season, days):
@@ -85,7 +87,7 @@ def _cz(season, days):
                 yield _local(d, g["time"].zfill(5)), g["home"]["short_name"], g["visitor"]["short_name"]
 
 
-READ = {"fi": _fi, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se,
+READ = {"fi": _fi, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
         "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz}
 
 

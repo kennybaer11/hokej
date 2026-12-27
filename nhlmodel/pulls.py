@@ -193,12 +193,18 @@ def teams(games, rows):
             k, c = (g["league"], t), g["coach"][s]
             if c and c != latest.get(k):
                 latest[k], since[k] = c, g["date"]
-    # his first game with the club, last season included
+    # when he took over, last season included: back to the last game of a real predecessor, so that neither a night he
+    # stood in earlier counts, nor one when somebody stood in for him ends it
+    closed = set()
     for g in sorted(games, key=lambda g: g["date"], reverse=True):
         for s, t in (("h", g["home"]), ("a", g["away"])):
-            k = (g["league"], t)
-            if k in latest and g["coach"][s] == latest[k]:
+            k, c = (g["league"], t), g["coach"][s]
+            if k not in latest or k in closed or not c:
+                continue
+            if c == latest[k]:
                 since[k] = min(since[k], g["date"])
+            elif stood[k, c] >= 4:
+                closed.add(k)
     for g in sorted(games, key=lambda g: g["date"]):  # who was there before him (maybe last season)
         for s, t in (("h", g["home"]), ("a", g["away"])):
             k = (g["league"], t)

@@ -153,7 +153,7 @@ from `C:\Users\kenny\posession\scraper\.env` (`nhlmodel/config.py`). This reposi
 
 Which teams empty the net when they trail by three, when, on a power play or not, and who scores next.
 Separate from the points model. Leagues: Liiga, DEL, National League, ICE Hockey League (Austria), SHL,
-Metal Ligaen, Extraliga. Only this season counts, until the end of October last season as well. The Alps Hockey League is not covered: its data
+HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga. Only this season counts, until the end of October last season as well. The Alps Hockey League is not covered: its data
 service only accepts the league's own site.
 
 ```powershell
@@ -168,8 +168,8 @@ situation and how the chance for the next game is worked out is described at the
 - `pullfeeds.py` reads the official game reports (`data/pulls/`). Czechia publishes only each goalie's minutes, so
   the time is worked out from them, the goals, the penalties and the commentary; `approx` marks an estimate.
   The Danish report leaves out roughly one pull in six.
-- **Each autumn** add the new SHL schedule id to `SHL` in `pullfeeds.py` (the number in the stats.swehockey.se
-  schedule address, play-offs in spring too), else Sweden has no games.
+- **Each autumn** add the new SHL and HockeyAllsvenskan schedule ids to `SWE` in `pullfeeds.py` (the number in the
+  stats.swehockey.se schedule address, SHL play-offs in spring too), else those leagues get no new games.
 - `pullgames.py` reads the fixtures of the next ten days for the page's "Today" list (Prague time).
 - `pullcoach.py` has the coaches. Finland and Germany do not name them in the report: past changes are typed in
   (`SEED`), new ones are looked up on Wikipedia and penny-del.org. The other leagues name the coach per game.

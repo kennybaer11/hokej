@@ -12,6 +12,7 @@ the final score (such a game is left out of the study). `approx` marks a pull wh
 | National L.   | nationalleague.ch JSON                | out / in                  | in the report  |
 | ICE (Austria) | JSON behind ice.hockey's game centre  | off / on                  | in the report  |
 | SHL           | stats.swehockey.se                    | GK Out / GK In            | lineup page    |
+| HockeyAllsv.  | the same                              | the same                  | lineup page    |
 | Metal Ligaen  | JSON behind metalligaen.dk            | off / on                  | in the report  |
 | Extraliga     | hokej.cz box score + commentary       | goalie's ice time, see cz | in commentary  |
 """
@@ -33,7 +34,9 @@ UA = "hokej-stats/1.0"
 PAUSE, WORKERS = 0.3, 2  # per league: two requests at a time, a pause after each
 S3 = "https://s3.dualstack.eu-west-1.amazonaws.com/"
 # season = the year it starts in
-SHL = {2025: ["18263", "19791"], 2026: ["20961"]}  # swehockey ids: regular season, play-offs; add each new one by hand
+# swehockey ids: regular season, play-offs; add each new one by hand
+SWE = {"se": {2025: ["18263", "19791"], 2026: ["20961"]},  # SHL
+       "sa": {2025: ["18266"], 2026: ["20962"]}}  # HockeyAllsvenskan
 DEL_MONTHS = ["september", "oktober", "november", "dezember", "januar", "februar", "maerz"]
 BERLIN = ZoneInfo("Europe/Berlin")
 
@@ -278,9 +281,9 @@ def hz(g, raw):
 
 
 # ---- Sweden --------------------------------------------------------------------------------------
-def se_list(season):
+def se_list(season, league="se"):
     out = []
-    for sid in SHL.get(season, []):
+    for sid in SWE[league].get(season, []):
         day = None
         for r in re.findall(r"<tr>.*?(?=<tr>|</table>)", fetch(f"https://stats.swehockey.se/ScheduleAndResults/Schedule/{sid}")
                             or "", re.S):
@@ -484,6 +487,7 @@ LEAGUES = {
     "ch": ("National League", "Switzerland", ch_list, ch),
     "at": ("ICE Hockey League", "Austria", lambda s: _hz_list("icehl.hokejovyzapis.cz", s), hz),
     "se": ("SHL", "Sweden", se_list, se),
+    "sa": ("HockeyAllsvenskan", "Sweden", lambda s: se_list(s, "sa"), se),
     "dk": ("Metal Ligaen", "Denmark", lambda s: _hz_list("den.hokejovyzapis.cz", s), hz),
     "cz": ("Extraliga", "Czechia", cz_list, cz),
 }
