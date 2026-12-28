@@ -454,8 +454,8 @@ def state(lg, g, raw, mem, now=None):
         for x, y in p["empty"][side]:
             on = y >= p["end"] and phase == "play"  # nobody came back in so far; a spell up to 60:00 is over in overtime
             y = min(y, clock) if on or y >= p["end"] else y
-            if x < 2400 or y - x > MAX_EMPTY or _margin(goals, side, x) <= 0:
-                continue  # a team that does not trail only waits for a penalty on the opponent
+            if not 2400 <= x < 3600 or y - x > MAX_EMPTY or _margin(goals, side, x) <= 0:
+                continue  # a team that does not trail only waits for a penalty on the opponent; in overtime nobody trails
             if on:
                 net, net_at = side, x
                 # so may a trailing one: nobody can tell until the whistle
