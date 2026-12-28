@@ -1,4 +1,4 @@
-"""Game reports of the European leagues for the goalie-pull study (pulls.py).
+"""Game reports of the European leagues, the NHL and the AHL for the goalie-pull study (pulls.py).
 
 Every league's report is turned into the same shape:
   {id, league, season, date, home, away, coach: {h, a}, goals: [[second, side]],
@@ -18,6 +18,8 @@ the final score (such a game is left out of the study). `approx` marks a pull wh
 | Metal Ligaen  | JSON behind metalligaen.dk            | off / on                  | in the report  |
 | Elite League  | eliteleague.co.uk events              | "Empty net" / "Incoming"  | lineup page    |
 | Ligue Magnus  | data inside liguemagnus.com/rencontre | in / out                  | in the report  |
+| NHL           | the watcher's own files (data/raw)    | goalies' shifts           | pullcoach.py   |
+| AHL           | the league's official game report     | goalie's ice time, spells | pullcoach.py   |
 | Extraliga     | hokej.cz box score + commentary       | goalie's ice time, see cz | in commentary  |
 """
 import base64
@@ -813,6 +815,177 @@ def fr(g, raw):
     return game(g, goals, {s: stints(ev[s], end) for s in "ha"}, pens, (coach.get("h"), coach.get("a")), end=end)
 
 
+# ---- NHL -----------------------------------------------------------------------------------------
+NHL_RAW = DATA / "raw"  # play-by-play and shifts the watcher keeps anyway (ingest.py); nothing is downloaded here
+
+
+def nh_raw(kind, i):
+    p = NHL_RAW / kind / f"{i}.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+def nh_team(t):
+    return f"{t['placeName']['default']} {t['commonName']['default']}"
+
+
+def nh_list(season):
+    """Every finished game on the disk; those listed before are not opened again."""
+    f = ROOT / f"nh_{season}_list.json"
+    known = {g["id"]: g for g in json.loads(f.read_text(encoding="utf-8"))} if f.exists() else {}
+    for p in sorted((NHL_RAW / "pbp").glob(f"{season}*.json")):
+        if p.stem not in known:
+            d = nh_raw("pbp", p.stem)
+            if d["gameState"] in ("OFF", "FINAL") and d["gameType"] in (2, 3):
+                known[p.stem] = {"id": p.stem, "date": d["gameDate"], "home": nh_team(d["homeTeam"]), "away": nh_team(d["awayTeam"]),
+                                 "score": [d["homeTeam"]["score"], d["awayTeam"]["score"]],
+                                 "so": (d.get("gameOutcome") or {}).get("lastPeriodType") == "SO", "urls": []}
+    return list(known.values())
+
+
+def nh_codes(marks):
+    """[(second, net empty)] of all events -> [[from, to]], halfway between the events around each change."""
+    out, since, last = [], None, 0
+    for t, bare in marks:
+        at = (last + t) // 2 if t - last > 4 else t
+        if bare and since is None:
+            since = at
+        elif not bare and since is not None:
+            out.append([since, max(at, since + 1)])
+            since = None
+        last = t
+    return out + ([[since, max(last, since + 1)]] if since is not None else [])
+
+
+def nh(g, raw):
+    """The goalies' shifts to the second. About a third of the games of 2026/27 came without them: there the state of
+    the ice in every event is used (situationCode: away goalie, away skaters, home skaters, home goalie), which gave the
+    same answer in all 314 three-down situations where both exist, the minute within 12 s in nine of ten."""
+    d = nh_raw("pbp", g["id"])
+    home = d["homeTeam"]["id"]
+    at = lambda p, k="timeInPeriod": 1200 * (p["periodDescriptor"]["number"] - 1) + sec(p[k])
+    plays = [p for p in d["plays"] if p["periodDescriptor"]["periodType"] != "SO"]
+    who = lambda p: "h" if p["details"].get("eventOwnerTeamId") == home else "a"
+    goals = [(at(p), who(p)) for p in plays if p["typeDescKey"] == "goal"]
+    pens = [(who(p), at(p), p["details"].get("duration"), p["details"].get("committedByPlayerId") or p["details"].get("servedByPlayerId"))
+            for p in plays if p["typeDescKey"] == "penalty"]
+    end = max([3600] + [at(p) for p in plays])
+    goalies = {p["playerId"]: "h" if p["teamId"] == home else "a" for p in d["rosterSpots"] if p["positionCode"] == "G"}
+    on = {"h": [], "a": []}
+    for x in (nh_raw("shifts", g["id"]) or {"data": []})["data"]:
+        if x["playerId"] in goalies and x.get("typeCode", 517) == 517 and x.get("duration"):
+            base = 1200 * (x["period"] - 1)
+            on[goalies[x["playerId"]]].append((base + sec(x["startTime"]), base + sec(x["endTime"])))
+    empty = {}
+    for s in "ha":
+        marks = [(at(p), p["situationCode"][3 if s == "h" else 0] == "0") for p in plays if len(p.get("situationCode") or "") == 4]
+        marks.sort(key=lambda x: x[0])  # by time only: the order within a second matters
+        if not on["h"] or not on["a"]:
+            empty[s] = nh_codes(marks)
+            continue
+        now, out = 0, []
+        for a, b in sorted(on[s]) + [(end, end)]:
+            inside = [bare for t, bare in marks if now + 2 < t < a - 2]
+            if a > now and (not inside or any(inside)):  # else a hole in the shifts: the events saw him in the net
+                out.append([now, a])
+            now = max(now, b)
+        empty[s] = out
+    return game(g, goals, empty, penalties(pens, goals), end=end, approx=not on["h"] or not on["a"])
+
+
+# ---- AHL -----------------------------------------------------------------------------------------
+AH = "https://lscluster.hockeytech.com/"
+AH_IDS = {2025: (1027774, 1028925), 2026: (1029071, 1030222)}  # regular season, in the order of the schedule; add by hand
+AH_NAME = {
+    "Abbotsford": "Abbotsford Canucks", "Bakersfield": "Bakersfield Condors", "Belleville": "Belleville Senators",
+    "Bridgeport": "Bridgeport Islanders", "Calgary": "Calgary Wranglers", "Charlotte": "Charlotte Checkers",
+    "Chicago": "Chicago Wolves", "Cleveland": "Cleveland Monsters", "Coachella Valley": "Coachella Valley Firebirds",
+    "Colorado": "Colorado Eagles", "Grand Rapids": "Grand Rapids Griffins", "Hamilton": "Hamilton Hammers",
+    "Hartford": "Hartford Wolf Pack", "Henderson": "Henderson Silver Knights", "Hershey": "Hershey Bears", "Iowa": "Iowa Wild",
+    "Laval": "Laval Rocket", "Lehigh Valley": "Lehigh Valley Phantoms", "Manitoba": "Manitoba Moose",
+    "Milwaukee": "Milwaukee Admirals", "Ontario": "Ontario Reign", "Providence": "Providence Bruins",
+    "Rochester": "Rochester Americans", "Rockford": "Rockford IceHogs", "San Diego": "San Diego Gulls",
+    "San Jose": "San Jose Barracuda", "Springfield": "Springfield Thunderbirds", "Syracuse": "Syracuse Crunch",
+    "Texas": "Texas Stars", "Toronto": "Toronto Marlies", "Tucson": "Tucson Roadrunners", "Utica": "Utica Comets",
+    "Wilkes-Barre/Scranton": "Wilkes-Barre/Scranton Penguins"}
+
+
+def ah_url(i):
+    return f"{AH}game_reports/official-game-report.php?lang_id=1&client_code=ahl&game_id={i}"
+
+
+def ah_head(i, page):
+    """The game a report is about; None while it is not there or not finished."""
+    m = re.search(r"Gamesheet: (.+?) at (.+?) - (\w{3} \d{1,2}, \d{4})", text(page or ""))
+    t = text(page or "")
+    score = re.search(rf"{re.escape(m[1])} (\d+) at {re.escape(m[2])} (\d+)", t) if m else None
+    if not score or not re.search(r"Game End: \d", t):
+        return None
+    return {"id": str(i), "date": f"{datetime.strptime(m[3], '%b %d, %Y'):%Y-%m-%d}", "home": AH_NAME.get(m[2], m[2]),
+            "away": AH_NAME.get(m[1], m[1]), "score": [int(score[2]), int(score[1])], "so": bool(re.search(r"SCORING 1 2 3 .*?SO T ", t)),
+            "ot": bool(re.search(r"SCORING 1 2 3 OT", t)), "urls": [ah_url(i)]}
+
+
+def ah_list(season):
+    """The finished games. Reports appear with the game, so the numbers are tried upwards until twenty in a row are missing."""
+    f, raw = ROOT / f"ah_{season}_list.json", ROOT / "raw" / "ah"
+    known = {int(g["id"]): g for g in json.loads(f.read_text(encoding="utf-8"))} if f.exists() else {}
+    lo, hi = AH_IDS.get(season, (0, -1))
+
+    def one(i):
+        p = raw / f"{i}.gz"
+        page = json.loads(gzip.decompress(p.read_bytes()))[0] if p.exists() else fetch(ah_url(i))
+        g = ah_head(i, page)
+        if g and not p.exists():
+            p.write_bytes(gzip.compress(json.dumps([page], ensure_ascii=False).encode("utf-8")))
+        return i, g
+    todo = [i for i in range(lo, hi + 1) if i not in known]
+    with ThreadPoolExecutor(WORKERS) as ex:
+        for k in range(0, len(todo), 20):
+            found = {i: g for i, g in ex.map(one, todo[k:k + 20]) if g}
+            known.update(found)
+            if not found and todo[k] > max(known, default=0):
+                break
+    return [known[i] for i in sorted(known)]
+
+
+def ah_spells(gone, goals, bare, own, side):
+    """spells(), but a short absence without a goal while the net was empty is no pull: here the goalie's minutes also
+    leave out delayed penalties. Tried on 1,723 NHL games with exact times, such cases were wrong 16 times in 20.
+    More than 8 minutes is a change of goalies never written down."""
+    if not 0 < gone <= 480 or gone < 60 and not any(t >= 2400 for t in bare + own):
+        return []
+    return spells(gone, goals, bare, own, side)
+
+
+def ah(g, raw):
+    """Like DEL2: how long each goalie played, and which goals went into an empty net (EN); the times are worked out."""
+    page = raw[0]
+    rows = [[text(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)] for r in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S)]
+    period = lambda p: {"1st": 0, "2nd": 1200, "3rd": 2400, "OT": 3600}.get(p, 3600 + 1200 * (int(p[0]) - 1) if re.fullmatch(r"\dOT", p) else None)
+    goals, own, bare, pens, was = [], {"h": [], "a": []}, {"h": [], "a": []}, [], (0, 0)
+    for c in rows:
+        if len(c) >= 12 and re.fullmatch(r"\d+ - \d+", c[0]) and period(c[2]) is not None and re.fullmatch(r"\d+:\d\d", c[4]):
+            now = tuple(map(int, c[0].split(" - ")))  # visitors first
+            s, t = "a" if now[0] > was[0] else "h", period(c[2]) + sec(c[4])
+            was = now
+            goals.append((t, s))
+            if "EN" in c[7]:
+                bare["a" if s == "h" else "h"].append(t)
+            on = c[9 if s == "a" else 11].split()
+            if len(on) >= 6:
+                own[s].append(t)
+        elif len(c) >= 6 and c[1] in ("V", "H") and period(c[0]) is not None and re.fullmatch(r"\d+:\d\d", c[5]):
+            pens.append(("h" if c[1] == "H" else "a", period(c[0]) + sec(c[5]), int(float(c[3] or 0)), c[2]))
+    over = [t for t, _ in goals if t > 3600]
+    played = [sec(x) for x in re.findall(r"Totals: (\d+:\d\d) \d+ \d+ \d+", text(page))]  # visitors, home
+    if len(played) != 2:
+        raise ValueError("no goalie minutes")
+    end = 3600 if not g["ot"] else over[-1] if over and not g["so"] else 3900
+    gone = {"a": end - played[0], "h": end - played[1]}
+    empty = {s: ah_spells(gone[s], goals, bare[s], own[s], s) for s in "ha"}
+    return game(g, goals, empty, penalties(pens, goals), end=end, approx=True)
+
+
 LEAGUES = {
     "fi": ("Liiga", "Finland", fi_list, fi),
     "me": ("Mestis", "Finland", me_list, me),
@@ -826,6 +999,8 @@ LEAGUES = {
     "cz": ("Extraliga", "Czechia", cz_list, cz),
     "uk": ("Elite League", "United Kingdom", uk_list, uk),
     "fr": ("Ligue Magnus", "France", fr_list, fr),
+    "nh": ("NHL", "North America", nh_list, nh),
+    "ah": ("AHL", "North America", ah_list, ah),
 }
 
 
@@ -848,6 +1023,12 @@ def collect(league, season, log=print, reparse=False):
     def one(g):
         g = {**g, "league": league, "season": season}
         p = raw_dir / f"{g['id']}.gz"
+        if not g["urls"]:  # NHL: on the disk already
+            try:
+                return parse(g, None)
+            except Exception as e:
+                bad.append(f"{g['id']}: {e.__class__.__name__} {e}")
+                return None
         # reports get corrected in the first days: read those again
         if not p.exists() or (not reparse and g["date"] >= recent):
             raw = [fetch(u) for u in g["urls"]]

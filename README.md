@@ -149,7 +149,7 @@ pick is logged, after `paste` and after the daily settlement. `py -m nhlmodel pu
 Both read `DATABASE_URL`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` from environment variables or
 from `C:\Users\kenny\posession\scraper\.env` (`nhlmodel/config.py`). This repository holds no secrets.
 
-## Goalie pulls at three down (Europe)
+## Goalie pulls at three down (Europe, NHL, AHL)
 
 Which teams empty the net when they trail by three, when, on a power play or not, and who scores next.
 The Spengler Cup (`sp`, spenglercup.ch) is only in the fixtures and the live box: it does not report goalies, its teams keep
@@ -157,7 +157,8 @@ the figures of their own league.
 
 Separate from the points model. Leagues: Liiga, Mestis, DEL, DEL2, National League, ICE Hockey League (Austria), SHL,
 HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga, UK Elite League (no Challenge
-Cup, no two-game quarter-finals), Ligue Magnus (France). Only this season counts, until the end of October last season as well. The Alps
+Cup, no two-game quarter-finals), Ligue Magnus (France), NHL (from the files in `data/raw`, no
+download of its own), AHL (official game reports, times worked out as for DEL2). NHL and AHL: regular season, no live box. Only this season counts, until the end of October last season as well. The Alps
 Hockey League is not covered: its data service only accepts the league's own site.
 
 ```powershell

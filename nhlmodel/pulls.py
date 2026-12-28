@@ -1,6 +1,6 @@
 """Do teams pull the goalie when they trail by three?   py -m nhlmodel pulls [--no-fetch] [--league se]
 
-Seven European top leagues, last season and this one (pullfeeds.py reads the reports, pullcoach.py the coaches).
+European leagues, the NHL and the AHL, last season and this one (pullfeeds.py reads the reports, pullcoach.py the coaches).
 
 A SITUATION is a team trailing by exactly three in the last ten minutes (from 50:00) for at least MIN_DOWN
 seconds, or pulling its goalie at three down at any time in the third period. One per team and game.
@@ -68,7 +68,8 @@ def _delayed(g, side, a, b):
         return False  # they scored and he left again soon after: they were chasing the game
     if b - a <= 12 and any(s == side and abs(t - b) <= 1 for t, s in g["goals"]):
         return True  # they scored within seconds: the coming penalty was wiped out and is not in the report
-    return b - a <= 40 and any(s != side and abs(x - b) <= 2 for s, x, _ in g["pens"])
+    # before 48:20 nobody chases a game for a minute: a longer wait for the whistle
+    return b - a <= (40 if a >= 2900 else 90) and any(s != side and abs(x - b) <= 2 for s, x, _ in g["pens"])
 
 
 def situations(g):

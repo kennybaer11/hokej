@@ -5,6 +5,9 @@ tidying (typos, "Surname First", "R. Reichel"). Finland (both leagues) and Germa
 SEED (checked by hand, 26 Dec 2026) plus a daily look at:
   Finland  the coach column of Wikipedia's season article, where a change carries the date of its source
   Mestis   the same column of the Finnish Wikipedia; a change without a date is dated to the day it was seen
+  NHL, AHL Wikipedia: the coaching changes of the season's article with their day, and the coach columns of "List of
+           NHL head coaches" and "American Hockey League", where a new name is dated to the day it was seen
+           (seed checked 28 Dec 2026; the AHL's from that column at nine dates of both seasons)
   Germany  the "Trainer" on each club page of penny-del.org; a change is dated to the day it was seen
 What the daily look finds is kept in data/pulls/coaches.json.
 """
@@ -74,6 +77,75 @@ SEED = {
         "Pinguins Bremerhaven": [("2025-08-01", "Alexander Sulzer")],
         "Schwenninger Wild Wings": [("2025-08-01", "Steve Walker")],
         "Straubing Tigers": [("2025-08-01", "Craig Woodcroft")],
+    },
+    "nh": {
+        "Anaheim Ducks": [("2025-08-01", "Joel Quenneville")],
+        "Boston Bruins": [("2025-08-01", "Marco Sturm")],
+        "Buffalo Sabres": [("2025-08-01", "Lindy Ruff")],
+        "Calgary Flames": [("2025-08-01", "Ryan Huska")],
+        "Carolina Hurricanes": [("2025-08-01", "Rod Brind'Amour")],
+        "Chicago Blackhawks": [("2025-08-01", "Jeff Blashill")],
+        "Colorado Avalanche": [("2025-08-01", "Jared Bednar")],
+        "Columbus Blue Jackets": [("2025-08-01", "Dean Evason"), ("2026-01-12", "Rick Bowness")],
+        "Dallas Stars": [("2025-08-01", "Glen Gulutzan")],
+        "Detroit Red Wings": [("2025-08-01", "Todd McLellan")],
+        "Edmonton Oilers": [("2025-08-01", "Kris Knoblauch"), ("2026-08-01", "Mike Babcock")],
+        "Florida Panthers": [("2025-08-01", "Paul Maurice")],
+        "Los Angeles Kings": [("2025-08-01", "Jim Hiller"), ("2026-03-01", "D. J. Smith"), ("2026-08-01", "Peter Laviolette")],
+        "Minnesota Wild": [("2025-08-01", "John Hynes")],
+        "Montréal Canadiens": [("2025-08-01", "Martin St. Louis")],
+        "Nashville Predators": [("2025-08-01", "Andrew Brunette")],
+        "New Jersey Devils": [("2025-08-01", "Sheldon Keefe")],
+        "New York Islanders": [("2025-08-01", "Patrick Roy"), ("2026-04-05", "Peter DeBoer")],
+        "New York Rangers": [("2025-08-01", "Mike Sullivan")],
+        "Ottawa Senators": [("2025-08-01", "Travis Green")],
+        "Philadelphia Flyers": [("2025-08-01", "Rick Tocchet")],
+        "Pittsburgh Penguins": [("2025-08-01", "Dan Muse")],
+        "San Jose Sharks": [("2025-08-01", "Ryan Warsofsky")],
+        "Seattle Kraken": [("2025-08-01", "Lane Lambert")],
+        "St. Louis Blues": [("2025-08-01", "Jim Montgomery")],
+        "Tampa Bay Lightning": [("2025-08-01", "Jon Cooper")],
+        "Toronto Maple Leafs": [("2025-08-01", "Craig Berube"), ("2026-08-01", "Jim Hiller"), ("2026-12-27", "Gerard Gallant")],
+        "Utah Mammoth": [("2025-08-01", "André Tourigny")],
+        "Vancouver Canucks": [("2025-08-01", "Adam Foote"), ("2026-08-01", "Manny Malhotra")],
+        "Vegas Golden Knights": [("2025-08-01", "Bruce Cassidy"), ("2026-03-29", "John Tortorella"), ("2026-08-01", "Ryan Craig")],
+        "Washington Capitals": [("2025-08-01", "Spencer Carbery")],
+        "Winnipeg Jets": [("2025-08-01", "Scott Arniel")],
+    },
+    "ah": {
+        "Abbotsford Canucks": [("2025-08-01", "Manny Malhotra"), ("2026-08-01", "Ryan Papaioannou")],
+        "Bakersfield Condors": [("2025-08-01", "Colin Chaulk")],
+        "Belleville Senators": [("2025-08-01", "David Bell"), ("2025-12-17", "Andrew Campbell")],
+        "Bridgeport Islanders": [("2025-08-01", "Rocky Thompson")],
+        "Calgary Wranglers": [("2025-08-01", "Brett Sutter")],
+        "Charlotte Checkers": [("2025-08-01", "Geordie Kinnear")],
+        "Chicago Wolves": [("2025-08-01", "Cam Abbott"), ("2025-12-12", "Spiros Anastas")],
+        "Cleveland Monsters": [("2025-08-01", "Trent Vogelhuber"), ("2026-08-01", "Nick Bootland")],
+        "Coachella Valley Firebirds": [("2025-08-01", "Derek Laxdal")],
+        "Colorado Eagles": [("2025-08-01", "Mark Letestu"), ("2026-08-01", "Jussi Ahokas")],
+        "Grand Rapids Griffins": [("2025-08-01", "Dan Watson")],
+        "Hamilton Hammers": [("2026-08-01", "Jay McKee")],
+        "Hartford Wolf Pack": [("2025-08-01", "Grant Potulny"), ("2026-08-01", "Jay Leach")],
+        "Henderson Silver Knights": [("2025-08-01", "Ryan Craig"), ("2026-08-01", "Joel Ward")],
+        "Hershey Bears": [("2025-08-01", "Derek King")],
+        "Iowa Wild": [("2025-08-01", "Greg Cronin"), ("2026-08-01", "Stu Bickel")],
+        "Laval Rocket": [("2025-08-01", "Pascal Vincent"), ("2026-08-01", "Daniel Jacob")],
+        "Lehigh Valley Phantoms": [("2025-08-01", "John Snowden")],
+        "Manitoba Moose": [("2025-08-01", "Mark Morrison")],
+        "Milwaukee Admirals": [("2025-08-01", "Karl Taylor")],
+        "Ontario Reign": [("2025-08-01", "Andrew Lord")],
+        "Providence Bruins": [("2025-08-01", "Ryan Mougenel"), ("2026-08-01", "Trent Whitfield")],
+        "Rochester Americans": [("2025-08-01", "Michael Leone")],
+        "Rockford IceHogs": [("2025-08-01", "Jared Nightingale")],
+        "San Diego Gulls": [("2025-08-01", "Matt McIlvane"), ("2026-08-01", "Dave Manson")],
+        "San Jose Barracuda": [("2025-08-01", "John McCarthy")],
+        "Springfield Thunderbirds": [("2025-08-01", "Steve Konowalchuk"), ("2026-01-19", "Steve Ott")],
+        "Syracuse Crunch": [("2025-08-01", "Joel Bouchard")],
+        "Texas Stars": [("2025-08-01", "Toby Petersen")],
+        "Toronto Marlies": [("2025-08-01", "John Gruden"), ("2026-08-01", "Steve Sullivan")],
+        "Tucson Roadrunners": [("2025-08-01", "Steve Potvin")],
+        "Utica Comets": [("2025-08-01", "Ryan Parent")],
+        "Wilkes-Barre/Scranton Penguins": [("2025-08-01", "Kirk MacDonald")],
     },
 }
 WIKI_NAME = {"Kiekko-Espoo": "K-Espoo"}
@@ -230,8 +302,49 @@ def _del():
     return out
 
 
+RAW = "https://en.wikipedia.org/w/index.php?action=raw&title="
+MONTHS = "January February March April May June July August September October November December".split()
+
+
+def _plain(s):
+    """Wikitext of a table cell as text; an interim coach (star or note) is a coach like any other here."""
+    s = re.sub(r"<ref[^>]*/>|<ref.*?</ref>", "", s, flags=re.S)
+    s = re.sub(r"\{\{sortname\|([^|}]*)\|([^|}]*)[^}]*\}\}", r"\1 \2", s, flags=re.I)
+    s = re.sub(r"\{\{[^{}]*\}\}", "", s)
+    s = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", s)
+    return re.sub(r"\s+", " ", re.sub(r"\(interim\)|\*|'{2,}|<[^>]+>", " ", s)).strip()
+
+
+def _changes(league, season):
+    """[(team, coach, day)]: who came in during the season, by the season's article; the day the old one left."""
+    page = fetch(f"{RAW}{season}%E2%80%93{(season + 1) % 100:02d}_{league}_season") or ""
+    m = re.search(r"=+ ?Coaching changes ?=+", page)
+    table = page[m.end():].split("\n|}", 1)[0] if m else ""
+    for row in re.split(r"In.season", table)[-1].split("\n|-")[1:] if re.search(r"In.season", table) else []:
+        cells = [_plain(c) for c in re.split(r"\n\|+|\|\|", "\n" + row.strip()) if c.strip()]
+        d = re.search(rf"({'|'.join(MONTHS)}) (\d{{1,2}}), (\d{{4}})", cells[-1]) if len(cells) >= 4 else None
+        if d and cells[2]:
+            yield cells[0], cells[2], f"{d[3]}-{MONTHS.index(d[1]) + 1:02d}-{int(d[2]):02d}"
+
+
+def _america(lg, season):
+    """[(team, coach, day or None)] for the NHL or AHL: the dated changes first, then everybody's coach now."""
+    out = list(_changes("NHL" if lg == "nh" else "AHL", season))
+    page = fetch(RAW + ("List_of_NHL_head_coaches" if lg == "nh" else "American_Hockey_League")) or ""
+    if lg == "ah":  # only the table with the coach column, not those of old champions
+        page = page.partition("Head coach")[2].split("\n|}", 1)[0]
+    for row in page.split("\n|-"):
+        cells = [_plain(re.sub(r"^[^\[\]{}|]*\|(?!\|)", "", c)) for c in re.split(r"\n[|!]|\|\|", row) if c.strip()]
+        team = next((i for i, c in enumerate(cells) if c.replace("Montreal", "Montréal") in SEED[lg]), None)
+        if team is not None and len(cells) > team + 1:
+            who = cells[team + 1] if lg == "nh" else cells[-2]  # AHL: the last column is the NHL affiliate
+            if re.fullmatch(r"[^\d=|]{5,40}", who):
+                out.append((cells[team].replace("Montreal", "Montréal"), who, None))
+    return out
+
+
 def refresh(season, log=print):
-    """Look for new coaches in Finland (both leagues) and Germany. Never raises."""
+    """Look for new coaches in Finland (both leagues), Germany, the NHL and the AHL. Never raises."""
     st = _load()
     try:
         cur = history("fi")
@@ -261,6 +374,20 @@ def refresh(season, log=print):
                 log(f"coach: {t} {c} (was {now})")
     except Exception as e:
         log(f"coaches Germany: {e.__class__.__name__}: {str(e)[:120]}")
+    for lg in ("nh", "ah"):
+        try:
+            cur = history(lg)
+            for t, c, day in _america(lg, season):
+                h = cur.get(t)
+                # a dated change is news unless he was already there; without a day only the coach of today counts
+                if h and not (any(_same(c, x) and d >= f"{season}-08-01" for d, x in h) if day else _same(c, h[-1][1])) \
+                        and not (day and _same(c, on_day(h, day) or "")):
+                    row = [day or f"{date.today()}", c]
+                    st.setdefault(lg, {}).setdefault(t, []).append(row)
+                    cur[t] = sorted(set(h) | {tuple(row)})
+                    log(f"coach: {t} {c} since {row[0]} (was {h[-1][1]})")
+        except Exception as e:
+            log(f"coaches {lg}: {e.__class__.__name__}: {str(e)[:120]}")
     st["checked"] = f"{datetime.now():%Y-%m-%d %H:%M}"
     FILE.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
 

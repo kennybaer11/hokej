@@ -1,4 +1,4 @@
-"""Fixtures of the European leagues, for the "today" list on betken.cz/hockey/pulls.
+"""Fixtures of all leagues, for the "today" list on betken.cz/hockey/pulls.
 
 fixtures(league) -> [(start as an aware datetime, home, away)] from today to DAYS ahead, games already
 played today included. Team names are spelled as in the game reports (pullfeeds.py).
@@ -9,7 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .pullfeeds import DEL_MONTHS, S3, SWE, d2_rows, fetch, fr_rows, fr_team, me_rows, text, uk_rows
+from .api import WEEK
+from .pullfeeds import AH, AH_NAME, DEL_MONTHS, S3, SWE, d2_rows, fetch, fr_rows, fr_team, me_rows, text, uk_rows
 
 DAYS = 10
 PRAGUE = ZoneInfo("Europe/Prague")  # Germany, Austria, Denmark, Sweden and Czechia share its time
@@ -102,6 +103,43 @@ def _fr(season, days):  # Paris shares Prague's time
         yield (_local(g["date_rencontre"][:10], g["date_rencontre"][11:16]), fr_team(g["receveur"]), fr_team(g["visiteur"]))
 
 
+NHL_NAME = {
+    "ANA": "Anaheim Ducks", "BOS": "Boston Bruins", "BUF": "Buffalo Sabres", "CAR": "Carolina Hurricanes",
+    "CBJ": "Columbus Blue Jackets", "CGY": "Calgary Flames", "CHI": "Chicago Blackhawks", "COL": "Colorado Avalanche",
+    "DAL": "Dallas Stars", "DET": "Detroit Red Wings", "EDM": "Edmonton Oilers", "FLA": "Florida Panthers",
+    "LAK": "Los Angeles Kings", "MIN": "Minnesota Wild", "MTL": "Montréal Canadiens", "NJD": "New Jersey Devils",
+    "NSH": "Nashville Predators", "NYI": "New York Islanders", "NYR": "New York Rangers", "OTT": "Ottawa Senators",
+    "PHI": "Philadelphia Flyers", "PIT": "Pittsburgh Penguins", "SEA": "Seattle Kraken", "SJS": "San Jose Sharks",
+    "STL": "St. Louis Blues", "TBL": "Tampa Bay Lightning", "TOR": "Toronto Maple Leafs", "UTA": "Utah Mammoth",
+    "VAN": "Vancouver Canucks", "VGK": "Vegas Golden Knights", "WPG": "Winnipeg Jets", "WSH": "Washington Capitals"}
+
+
+def _nh(season, days):
+    """The week the watcher last asked the NHL for anyway (api.schedule): no request of its own."""
+    for wk in json.loads(WEEK.read_text(encoding="utf-8"))["gameWeek"]:
+        for g in wk["games"]:
+            if g["gameType"] in (2, 3) and g.get("gameScheduleState", "OK") == "OK":
+                yield _utc(g["startTimeUTC"]), NHL_NAME[g["homeTeam"]["abbrev"]], NHL_NAME[g["awayTeam"]["abbrev"]]
+
+
+AH_ZONE = {"E": "America/New_York", "C": "America/Chicago", "M": "America/Denver", "A": "America/Denver", "P": "America/Los_Angeles"}
+
+
+def _ah(season, days):
+    """The coming week in the league's daily report: "Charlotte at Cleveland - 6:30 PM EST", the home team's time."""
+    page, day = fetch(f"{AH}daily-report/ahl/daily-report.html") or "", None
+    for a, b in re.findall(r"<td colspan='2'>(\w{3}, \w+ \d+)</td>|((?<=>)[^<>]+ at [^<>]+ - \d+:\d\d [AP]M \w+)", page):
+        if a:
+            month, n = a.split(", ")[1].title().split()
+            m = datetime.strptime(month, "%B").month
+            day = f"{season + (m < 8)}-{m:02d}-{int(n):02d}"
+        elif day:
+            away, home, t, zone = re.fullmatch(r"(.+?) at (.+) - (\d+:\d\d [AP]M) (\w+)", text(b)).groups()
+            where = ZoneInfo("America/Phoenix" if home == "Tucson" else AH_ZONE[zone[0]])
+            yield (_local(day, f"{datetime.strptime(t, '%I:%M %p'):%H:%M}", where).astimezone(PRAGUE),
+                   AH_NAME.get(home, home), AH_NAME.get(away, away))
+
+
 def _me(season, days):
     for _, _, day, t, home, away, _, _ in me_rows(season):
         yield _local(day, t, ZoneInfo("Europe/Helsinki")).astimezone(PRAGUE), home, away
@@ -136,7 +174,7 @@ def _sp(season, days):
 
 
 READ = {"fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
-        "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "fr": _fr, "sp": _sp}
+        "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "fr": _fr, "nh": _nh, "ah": _ah, "sp": _sp}
 
 
 def fixtures(league):

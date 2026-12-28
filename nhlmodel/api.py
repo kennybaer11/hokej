@@ -4,6 +4,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from datetime import date, timedelta
 from pathlib import Path
 
 UA = "hokej-model/0.1"
@@ -12,6 +13,7 @@ STATS = "https://api.nhle.com/stats/rest/en"
 DATA = Path(__file__).resolve().parent.parent / "data"
 RAW = DATA / "raw"
 PROCESSED = DATA / "processed"
+WEEK = DATA / "nhl_week.json"  # the current week of games, for pullgames.py
 
 
 def get_json(url, cache=None, retries=4):
@@ -42,7 +44,10 @@ def get_json(url, cache=None, retries=4):
 
 
 def schedule(day):
-    return get_json(f"{WEB}/schedule/{day}")
+    data = get_json(f"{WEB}/schedule/{day}")
+    if abs(date.fromisoformat(str(day)) - date.today()) <= timedelta(1) and data.get("gameWeek"):
+        WEEK.write_text(json.dumps({"gameWeek": data["gameWeek"]}), encoding="utf-8")
+    return data
 
 
 def play_by_play(game_id):
