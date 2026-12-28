@@ -842,8 +842,9 @@ def nh_list(season):
     return list(known.values())
 
 
-def nh_codes(marks):
-    """[(second, net empty)] of all events -> [[from, to]], halfway between the events around each change."""
+def nh_codes(marks, still=None):
+    """[(second, net empty)] of all events -> [[from, to]], halfway between the events around each change.
+    `still` is the end given to a net that is empty in the last event (a game being played)."""
     out, since, last = [], None, 0
     for t, bare in marks:
         at = (last + t) // 2 if t - last > 4 else t
@@ -853,7 +854,21 @@ def nh_codes(marks):
             out.append([since, max(at, since + 1)])
             since = None
         last = t
-    return out + ([[since, max(last, since + 1)]] if since is not None else [])
+    return out + ([[since, still or max(last, since + 1)]] if since is not None else [])
+
+
+def nh_events(d):
+    """(goals, penalties, {side: [(second, net empty)]}, last second) of a play-by-play."""
+    home = d["homeTeam"]["id"]
+    at = lambda p: 1200 * (p["periodDescriptor"]["number"] - 1) + sec(p["timeInPeriod"])
+    plays = [p for p in d["plays"] if p["periodDescriptor"]["periodType"] != "SO"]
+    who = lambda p: "h" if p["details"].get("eventOwnerTeamId") == home else "a"
+    goals = [(at(p), who(p)) for p in plays if p["typeDescKey"] == "goal"]
+    pens = [(who(p), at(p), p["details"].get("duration"), p["details"].get("committedByPlayerId") or p["details"].get("servedByPlayerId"))
+            for p in plays if p["typeDescKey"] == "penalty"]
+    marks = {s: sorted(((at(p), p["situationCode"][i] == "0") for p in plays if len(p.get("situationCode") or "") == 4),
+                       key=lambda x: x[0]) for s, i in (("h", 3), ("a", 0))}  # by time only: the order within a second matters
+    return goals, pens, marks, max([0] + [at(p) for p in plays])
 
 
 def nh(g, raw):
@@ -862,13 +877,8 @@ def nh(g, raw):
     same answer in all 314 three-down situations where both exist, the minute within 12 s in nine of ten."""
     d = nh_raw("pbp", g["id"])
     home = d["homeTeam"]["id"]
-    at = lambda p, k="timeInPeriod": 1200 * (p["periodDescriptor"]["number"] - 1) + sec(p[k])
-    plays = [p for p in d["plays"] if p["periodDescriptor"]["periodType"] != "SO"]
-    who = lambda p: "h" if p["details"].get("eventOwnerTeamId") == home else "a"
-    goals = [(at(p), who(p)) for p in plays if p["typeDescKey"] == "goal"]
-    pens = [(who(p), at(p), p["details"].get("duration"), p["details"].get("committedByPlayerId") or p["details"].get("servedByPlayerId"))
-            for p in plays if p["typeDescKey"] == "penalty"]
-    end = max([3600] + [at(p) for p in plays])
+    goals, pens, seen, last = nh_events(d)
+    end = max(3600, last)
     goalies = {p["playerId"]: "h" if p["teamId"] == home else "a" for p in d["rosterSpots"] if p["positionCode"] == "G"}
     on = {"h": [], "a": []}
     for x in (nh_raw("shifts", g["id"]) or {"data": []})["data"]:
@@ -877,8 +887,7 @@ def nh(g, raw):
             on[goalies[x["playerId"]]].append((base + sec(x["startTime"]), base + sec(x["endTime"])))
     empty = {}
     for s in "ha":
-        marks = [(at(p), p["situationCode"][3 if s == "h" else 0] == "0") for p in plays if len(p.get("situationCode") or "") == 4]
-        marks.sort(key=lambda x: x[0])  # by time only: the order within a second matters
+        marks = seen[s]
         if not on["h"] or not on["a"]:
             empty[s] = nh_codes(marks)
             continue

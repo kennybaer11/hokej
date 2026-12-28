@@ -21,8 +21,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from . import config, pullgames
+from .api import WEB, WEEK
 from .pullfeeds import (LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, d2_gone, d2_report, d2_rows, fetch, fr_data, fr_rows,
-                        fr_team, fr_url, me_events, me_rows, me_url, penalties, sec, spells, text, uk_rows)
+                        fr_team, fr_url, me_events, me_rows, me_url, nh_codes, nh_events, penalties, sec, spells, text, uk_rows)
 from .pulls import MAX_EMPTY, _delayed, _margin, _strength
 
 OUT = ROOT / "live.json"
@@ -129,7 +130,17 @@ def _sp(season, day):
             yield i, start, home, away, {}, [url]
 
 
-GAMES = {"fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
+def _nh(season, day):
+    """From the week the watcher last read: no request of its own."""
+    for wk in json.loads(WEEK.read_text(encoding="utf-8"))["gameWeek"]:
+        for g in wk["games"]:
+            if g["gameType"] in (2, 3) and g.get("gameScheduleState", "OK") == "OK":
+                yield (g["id"], pullgames._utc(g["startTimeUTC"]), pullgames.NHL_NAME[g["homeTeam"]["abbrev"]],
+                       pullgames.NHL_NAME[g["awayTeam"]["abbrev"]], {}, [f"{WEB}/gamecenter/{g['id']}/play-by-play"])
+
+
+NIGHT = {"nh", "ah"}  # played across midnight in Prague
+GAMES = {"nh": _nh, "fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
          "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "fr": _fr, "sp": _sp}
 
 
@@ -370,7 +381,31 @@ def sp_parsed(raw, g):
             "pens": [], "empty": {"h": [], "a": []}, "end": 3600}
 
 
-NOW = {"fi": fi_now, "me": me_now, "de": de_now, "d2": d2_now, "ch": ch_now, "at": hz_now, "dk": hz_now, "se": se_now, "sa": se_now, "cz": cz_now,
+def nh_now(raw, g):
+    d = json.loads(raw[0])
+    if d["gameState"] not in ("LIVE", "CRIT", "FINAL", "OFF"):
+        return None
+    n, kind, c = d["periodDescriptor"]["number"], d["periodDescriptor"]["periodType"], d["clock"]
+    whole = 300 if kind == "OT" and d["gameType"] == 2 else 1200
+    t = 1200 * (n - 1) + (whole if c["inIntermission"] else whole - c["secondsRemaining"])
+    phase = ("end" if d["gameState"] in ("FINAL", "OFF") else "so" if kind == "SO" else "break" if c["inIntermission"]
+             else "ot" if kind == "OT" else "play")
+    return {"phase": phase, "clock": 3900 if kind == "SO" else t, "h": d["homeTeam"].get("score") or 0, "a": d["awayTeam"].get("score") or 0}
+
+
+def nh_parsed(raw, g):
+    """Every event says who is on the ice, so a pull shows at the next event (shot, hit, face-off), mostly within seconds."""
+    d = json.loads(raw[0])
+    goals, pens, marks, _ = nh_events(d)
+    code = (d.get("situation") or {}).get("situationCode") or ""  # the state now, when the NHL gives it
+    if len(code) == 4 and (s := nh_now(raw, g)) and s["phase"] == "play":
+        for side, i in (("h", 3), ("a", 0)):
+            if s["clock"] >= max((t for t, _ in marks[side]), default=0):
+                marks[side].append((s["clock"], code[i] == "0"))
+    return {"goals": goals, "pens": penalties(pens, goals), "empty": {s: nh_codes(marks[s], 10 ** 6) for s in "ha"}, "end": 10 ** 6}
+
+
+NOW = {"nh": nh_now, "fi": fi_now, "me": me_now, "de": de_now, "d2": d2_now, "ch": ch_now, "at": hz_now, "dk": hz_now, "se": se_now, "sa": se_now, "cz": cz_now,
        "uk": uk_now, "fr": fr_now, "sp": sp_now}
 
 
@@ -394,7 +429,7 @@ def state(lg, g, raw, mem, now=None):
             "score": [0, 0], **g["extra"]}
     if lg in ("se", "sa") and (m := re.search(r"<title>\s*(\S+?)\s+-\s+(\S+)", raw[0])):
         stub["codes"] = [m[1], m[2]]
-    own = {"cz": cz_parsed, "sp": sp_parsed, "d2": d2_parsed}.get(lg)
+    own = {"nh": nh_parsed, "cz": cz_parsed, "sp": sp_parsed, "d2": d2_parsed}.get(lg)
     p = own(raw, g) if own else LEAGUES[lg][3](stub, raw)
     goals = [x for x in p["goals"]]
     h, a = s.get("h"), s.get("a")
@@ -466,6 +501,7 @@ class Live:
     def index(self, lg, now):
         """Today's games. Asked again while one of them has no report yet, otherwise rarely."""
         t = datetime.fromtimestamp(now, PRAGUE)
+        mine = (lambda s: t - LONGEST <= s <= t + timedelta(hours=2)) if lg in NIGHT else (lambda s: s.date() == t.date())
         near = [s for s in self.starts.get(lg, []) if s - timedelta(minutes=5) <= t <= s + LONGEST]
         known = sum(g["league"] == lg for g in self.games.values())
         wait = INDEX if near and known < len(self.starts[lg]) else 3600
@@ -475,11 +511,12 @@ class Live:
         try:
             season = pullgames._season(t)
             day = t.date()
-            self.starts[lg] = [s for s, *_ in pullgames.fixtures(lg) if s.date() == day]
+            coming = pullgames.READ[lg](season, [day]) if lg in NIGHT else pullgames.fixtures(lg)  # those of last evening too
+            self.starts[lg] = [s for s, *_ in coming if mine(s)]
             if not self.starts[lg]:
                 return
             for i, start, home, away, extra, urls in GAMES[lg](season, day):
-                if start.date() == day:
+                if mine(start):
                     self.games.setdefault((lg, str(i)), {"league": lg, "id": str(i), "season": season, "home": home, "away": away,
                                                          "start": start.isoformat(), "extra": extra, "urls": urls})
             self._say(lg, None) if self.failed.get(lg) else None
