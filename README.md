@@ -157,7 +157,7 @@ the figures of their own league.
 
 Separate from the points model. Leagues: Liiga, Mestis, DEL, DEL2, National League, ICE Hockey League (Austria), SHL,
 HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga, UK Elite League (no Challenge
-Cup, no two-game quarter-finals). Only this season counts, until the end of October last season as well. The Alps
+Cup, no two-game quarter-finals), Ligue Magnus (France). Only this season counts, until the end of October last season as well. The Alps
 Hockey League is not covered: its data service only accepts the league's own site.
 
 ```powershell

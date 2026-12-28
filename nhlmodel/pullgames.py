@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .pullfeeds import DEL_MONTHS, S3, SWE, d2_rows, fetch, me_rows, text, uk_rows
+from .pullfeeds import DEL_MONTHS, S3, SWE, d2_rows, fetch, fr_rows, fr_team, me_rows, text, uk_rows
 
 DAYS = 10
 PRAGUE = ZoneInfo("Europe/Prague")  # Germany, Austria, Denmark, Sweden and Czechia share its time
@@ -97,6 +97,11 @@ def _uk(season, days):
         yield _local(day, t, ZoneInfo("Europe/London")).astimezone(PRAGUE), home, away
 
 
+def _fr(season, days):  # Paris shares Prague's time
+    for g in fr_rows(season):
+        yield (_local(g["date_rencontre"][:10], g["date_rencontre"][11:16]), fr_team(g["receveur"]), fr_team(g["visiteur"]))
+
+
 def _me(season, days):
     for _, _, day, t, home, away, _, _ in me_rows(season):
         yield _local(day, t, ZoneInfo("Europe/Helsinki")).astimezone(PRAGUE), home, away
@@ -131,7 +136,7 @@ def _sp(season, days):
 
 
 READ = {"fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
-        "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "sp": _sp}
+        "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "fr": _fr, "sp": _sp}
 
 
 def fixtures(league):

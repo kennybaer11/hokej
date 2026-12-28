@@ -17,6 +17,7 @@ the final score (such a game is left out of the study). `approx` marks a pull wh
 | HockeyAllsv.  | the same                              | the same                  | lineup page    |
 | Metal Ligaen  | JSON behind metalligaen.dk            | off / on                  | in the report  |
 | Elite League  | eliteleague.co.uk events              | "Empty net" / "Incoming"  | lineup page    |
+| Ligue Magnus  | data inside liguemagnus.com/rencontre | in / out                  | in the report  |
 | Extraliga     | hokej.cz box score + commentary       | goalie's ice time, see cz | in commentary  |
 """
 import base64
@@ -747,6 +748,71 @@ def d2(g, raw):
                 [html.unescape(c) if c else None for c in coach] if len(coach) == 2 else (None, None), end, True)
 
 
+# ---- France --------------------------------------------------------------------------------------
+FR = "https://liguemagnus.com/"
+
+
+def fr_rows(season):
+    """Every game of the season as the site's calendar gets them: regular season, play-offs and play-downs."""
+    def ask(what):
+        return json.loads(fetch(f"{FR}wp-admin/admin-ajax.php?action={what}") or '{"data": {"data": []}}')["data"]["data"]
+    for c in ask("get_competition_by_type&id_type=1"):
+        if c["saison"] == season + 1:
+            for p in ask(f"get_phases&competition_id={c['id']}"):
+                for g in ask(f"get_rencontres&page=&equipe_id=&competition_id={c['id']}&phase_id={p['id']}"
+                             "&date_min=&date_max=&par_page=300&journee=&limite=0"):
+                    if g["receveur"] and g["visiteur"] and g["date_rencontre"]:
+                        yield g
+
+
+def fr_team(t):
+    return t["libelle_court"].strip().title()  # CERGY-PONTOISE
+
+
+def fr_url(g):
+    return f"{FR}rencontre/{g['id']}"
+
+
+def fr_list(season):
+    out = []
+    for g in fr_rows(season):
+        won = {s["equipe_id"]: s["score"] for s in g["score"] or []}
+        score = [won.get(g[k]["id"]) for k in ("receveur", "visiteur")]
+        if g["etat"] == "T" and None not in score:
+            out.append({"id": str(g["id"]), "date": g["date_rencontre"][:10], "home": fr_team(g["receveur"]),
+                        "away": fr_team(g["visiteur"]), "score": score, "so": g["victoire_par"] == "TAB", "urls": [fr_url(g)]})
+    return out
+
+
+def fr_data(page):
+    """The report as data; the page carries it for its own script."""
+    return json.loads(html.unescape(re.search(r':data="(\{&quot;.*?)"', page, re.S)[1]))
+
+
+def fr(g, raw):
+    """Goalies in and out, goals and the real ends of the penalties, all to the second."""
+    d = fr_data(raw[0])
+    side = {d["receveur"]["id"]: "h", d["visiteur"]["id"]: "a"}
+    goals, pens = [], []
+    for e in d["evenements"]:
+        s = side.get((e.get("equipe") or {}).get("id"))
+        if e["type"] == "BUT":
+            goals.append((e["temps"], s))
+        elif e["type"] == "SANCTION" and (e["temps_penalite"] or 99) <= 5:
+            a = e["temps"] if e["temps_debut_sanction"] is None else e["temps_debut_sanction"]
+            pens.append([s, a, e["temps_fin_sanction"] or a + 60 * e["temps_penalite"]])
+    end = max([3600] + [t for t, _ in goals])
+    ev = {"h": [], "a": []}
+    for m in d["mouvements"]:
+        s = side[m["equipe"]["id"]]
+        ev[s].append((m["temps_rentree_secondes"], "in"))
+        if m["temps_sortie_secondes"] is not None:
+            ev[s].append((m["temps_sortie_secondes"], "out"))
+    coach = {side.get(x["equipe_id"]): f"{x['nom']}, {x['prenom']}" for x in d["staffs"]
+             if "principal" in ((x["attributs"] or {}).get("libelle") or "")}
+    return game(g, goals, {s: stints(ev[s], end) for s in "ha"}, pens, (coach.get("h"), coach.get("a")), end=end)
+
+
 LEAGUES = {
     "fi": ("Liiga", "Finland", fi_list, fi),
     "me": ("Mestis", "Finland", me_list, me),
@@ -759,6 +825,7 @@ LEAGUES = {
     "dk": ("Metal Ligaen", "Denmark", lambda s: _hz_list("den.hokejovyzapis.cz", s), hz),
     "cz": ("Extraliga", "Czechia", cz_list, cz),
     "uk": ("Elite League", "United Kingdom", uk_list, uk),
+    "fr": ("Ligue Magnus", "France", fr_list, fr),
 }
 
 

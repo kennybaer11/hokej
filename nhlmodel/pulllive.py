@@ -9,7 +9,7 @@ Same sources and readers as pullfeeds.py, asked while the game is on. One round 
 Only a game near a three-goal deficit late on is asked often (FAST), the others every SLOW seconds.
 Liiga and the DEL need no coach here; the chances are added by the site from hockey.pull_team.
 
-Where the clock comes from: Liiga, Mestis, DEL2, ICE, Metal Ligaen and Sweden show it. The National League gives whole minutes, the
+Where the clock comes from: Liiga, Mestis, DEL2, Ligue Magnus, ICE, Metal Ligaen and Sweden show it. The National League gives whole minutes, the
 Extraliga the minute of the last comment (its pulls too: 86 of 133 found this season, 5 false), the DEL and the Elite League only the time of the last event.
 DEL2 says nothing of goalies leaving, but the box score counts their minutes along: when the clock runs and the
 goalie's time does not, the net is empty (d2_parsed).
@@ -21,8 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from . import config, pullgames
-from .pullfeeds import (LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, d2_gone, d2_report, d2_rows, fetch, me_events, me_rows,
-                        me_url, penalties, sec, spells, text, uk_rows)
+from .pullfeeds import (LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, d2_gone, d2_report, d2_rows, fetch, fr_data, fr_rows,
+                        fr_team, fr_url, me_events, me_rows, me_url, penalties, sec, spells, text, uk_rows)
 from .pulls import MAX_EMPTY, _delayed, _margin, _strength
 
 OUT = ROOT / "live.json"
@@ -110,6 +110,13 @@ def _uk(season, day):
                    home, away, {}, [f"{UK}{path}/events"])
 
 
+def _fr(season, day):
+    for g in fr_rows(season):
+        if g["date_rencontre"].startswith(str(day)):
+            yield (g["id"], pullgames._local(str(day), g["date_rencontre"][11:16]), fr_team(g["receveur"]), fr_team(g["visiteur"]), {},
+                   [fr_url(g)])
+
+
 def _me(season, day):
     for stage, i, d, t, home, away, _, _ in me_rows(season):
         if d == str(day):
@@ -123,7 +130,7 @@ def _sp(season, day):
 
 
 GAMES = {"fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
-         "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "sp": _sp}
+         "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "fr": _fr, "sp": _sp}
 
 
 # ---- where the game stands: {phase, clock, h, a} or None before the start; clock None = only the events tell ---------
@@ -306,6 +313,26 @@ def d2_parsed(raw, g):
             "end": 10 ** 6}
 
 
+def fr_now(raw, g):
+    d = fr_data(raw[0])
+    if not d["est_debute"]:
+        return None
+    # while it runs, the clock is the time since "reference_debut", which the site moves on at every stoppage
+    c = d["chronometre"] or {}
+    t = (c.get("milisecondes_total") or 0) / 1000
+    if not c.get("en_pause") and c.get("reference_debut"):
+        t += (datetime.now(timezone.utc) - datetime.fromisoformat(c["reference_debut"].replace("Z", "+00:00"))).total_seconds()
+    # an event can be typed in with a wrong time (59:35 while the clock stood at 44:05): only without a clock do they count
+    t = int(t) if t > 0 else max([e["temps"] or 0 for e in d["evenements"]], default=0)
+    over = d["est_terminee"] or d["etat"] == "T"
+    score = {s["equipe_id"]: s["score"] or 0 for s in d["scores"]}
+    h, a = (score.get(d[k]["id"], 0) for k in ("receveur", "visiteur"))
+    if t > 3600 and h != a and not over:
+        t = 3600  # left running after the third period
+    return {"phase": "end" if over else "so" if d["tirs_aux_but"] else "ot" if t > 3600 else "break" if t in (1200, 2400, 3600) else "play",
+            "clock": t, "h": h, "a": a}
+
+
 CUP_PHASE = {"one_third": ("play", 1), "break_one": ("break", 1), "two_third": ("play", 2), "break_two": ("break", 2),
              "three_third": ("play", 3), "break_three": ("break", 3), "overtime": ("ot", 4), "penalty": ("so", 4),
              "end": ("end", 3), "end_overtime": ("end", 4), "end_penalty": ("end", 4)}
@@ -344,7 +371,7 @@ def sp_parsed(raw, g):
 
 
 NOW = {"fi": fi_now, "me": me_now, "de": de_now, "d2": d2_now, "ch": ch_now, "at": hz_now, "dk": hz_now, "se": se_now, "sa": se_now, "cz": cz_now,
-       "uk": uk_now, "sp": sp_now}
+       "uk": uk_now, "fr": fr_now, "sp": sp_now}
 
 
 def _estimate(mem, last, period, now):
