@@ -171,6 +171,9 @@ The watcher on the laptop does the `--publish` run once a day (the server backup
 situation and how the chance for the next game is worked out is described at the top of `nhlmodel/pulls.py`.
 
 - `pulllive.py` reads the same sources while a game is on, for the "playing now" box (`hockey.pull_live`, one row).
+- `pullsk.py`: Slovakia, proven pulls only (`pulls --league sk`; also part of the full run). Its source has no goalie
+  times, only the goals charged to each goalie, so a pull is seen only when it ended with a goal into the empty net. A
+  separate table (`hockey.pull_proven`), never part of the rates or chances.
 - `pullfeeds.py` reads the official game reports (`data/pulls/`). Czechia publishes only each goalie's minutes, so
   the time is worked out from them, the goals, the penalties and the commentary; `approx` marks an estimate.
   DEL2 gives the same minutes plus the empty-net goals (`spells`, tested on eight leagues with known times: 96 % of the

@@ -163,6 +163,8 @@ def cmd_pulls(a):
         from . import pulllive
         return pulllive.run(publish=a.publish, leagues=a.league)
     from . import pulls
+    if a.league and "sk" in a.league and len(a.league) > 1:
+        raise SystemExit("sk (proven pulls only) runs on its own: --league sk")
     pulls.run(a.league, fetch=not a.no_fetch, publish=a.publish, reparse=a.reparse)
 
 
@@ -234,7 +236,7 @@ def main(argv=None):
     p = sub.add_parser("telegram-test", help="send one test message to the Telegram chat")
     p.set_defaults(f=cmd_telegram_test)
     p = sub.add_parser("pulls", help="European leagues: who pulls the goalie when trailing by three")
-    p.add_argument("--league", action="append", choices=["fi", "me", "de", "d2", "ch", "at", "se", "sa", "dk", "cz", "uk", "fr", "sp"],
+    p.add_argument("--league", action="append", choices=["fi", "me", "de", "d2", "ch", "at", "se", "sa", "dk", "cz", "uk", "fr", "sp", "sk"],
                    help="only this league (repeatable; default: all)")
     p.add_argument("--no-fetch", action="store_true", help="only the reports already on disk")
     p.add_argument("--reparse", action="store_true", help="read the saved reports again (after a change of the readers)")

@@ -396,7 +396,10 @@ def start_daily(log=print, every_h=20):
 
 
 def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
-    leagues = leagues or list(pullfeeds.LEAGUES)
+    from . import pullsk  # Slovakia: proven pulls only, kept apart from everything below
+    if leagues == ["sk"]:
+        return pullsk.run([g for g in load(pullfeeds.LEAGUES, False, log) if g["ok"]], fetch, publish, log)
+    whole, leagues = not leagues, leagues or list(pullfeeds.LEAGUES)
     pullfeeds.ROOT.mkdir(parents=True, exist_ok=True)
     if fetch:
         pullcoach.refresh(seasons()[-1], log)
@@ -413,4 +416,9 @@ def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
             log(f"pulls: not published, no games of {', '.join(gone)}")
         else:
             push(games, rows, log, pullgames.read_all(log) if fetch else None)
+    if whole:
+        try:
+            pullsk.run(games, fetch, publish, log)
+        except Exception as e:  # must not stop the others
+            log(f"sk: {e.__class__.__name__}: {str(e)[:150]}")
     return games, rows
