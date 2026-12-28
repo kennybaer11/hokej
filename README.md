@@ -155,7 +155,7 @@ Which teams empty the net when they trail by three, when, on a power play or not
 The Spengler Cup (`sp`, spenglercup.ch) is only in the fixtures and the live box: it does not report goalies, its teams keep
 the figures of their own league.
 
-Separate from the points model. Leagues: Liiga, Mestis, DEL, National League, ICE Hockey League (Austria), SHL,
+Separate from the points model. Leagues: Liiga, Mestis, DEL, DEL2, National League, ICE Hockey League (Austria), SHL,
 HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga, UK Elite League (no Challenge
 Cup, no two-game quarter-finals). Only this season counts, until the end of October last season as well. The Alps
 Hockey League is not covered: its data service only accepts the league's own site.
@@ -173,11 +173,13 @@ situation and how the chance for the next game is worked out is described at the
 - `pulllive.py` reads the same sources while a game is on, for the "playing now" box (`hockey.pull_live`, one row).
 - `pullfeeds.py` reads the official game reports (`data/pulls/`). Czechia publishes only each goalie's minutes, so
   the time is worked out from them, the goals, the penalties and the commentary; `approx` marks an estimate.
+  DEL2 gives the same minutes plus the empty-net goals (`spells`, tested on eight leagues with known times: 96 % of the
+  pulls found, 4 % false); live its goalie minutes stop when he leaves, so pulls are seen to the second.
   The Danish report leaves out roughly one pull in six.
 - **Each autumn** add the new SHL and HockeyAllsvenskan schedule ids to `SWE` in `pullfeeds.py` (the number in the
   stats.swehockey.se schedule address, SHL play-offs in spring too), else those leagues get no new games.
 - `pullgames.py` reads the fixtures of the next ten days for the page's "Today" list (Prague time).
-- `pullcoach.py` has the coaches. Finland and Germany do not name them in the report: past changes are typed in
+- `pullcoach.py` has the coaches. Finland and the DEL do not name them in the report: past changes are typed in
   (`SEED`), new ones are looked up on Wikipedia and penny-del.org. The other leagues name the coach per game.
 
 ## Paper trading (step 4)

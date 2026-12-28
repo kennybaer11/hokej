@@ -9,8 +9,10 @@ Same sources and readers as pullfeeds.py, asked while the game is on. One round 
 Only a game near a three-goal deficit late on is asked often (FAST), the others every SLOW seconds.
 Liiga and the DEL need no coach here; the chances are added by the site from hockey.pull_team.
 
-Where the clock comes from: Liiga, Mestis, ICE, Metal Ligaen and Sweden show it. The National League gives whole minutes, the
+Where the clock comes from: Liiga, Mestis, DEL2, ICE, Metal Ligaen and Sweden show it. The National League gives whole minutes, the
 Extraliga the minute of the last comment (its pulls too: 86 of 133 found this season, 5 false), the DEL and the Elite League only the time of the last event.
+DEL2 says nothing of goalies leaving, but the box score counts their minutes along: when the clock runs and the
+goalie's time does not, the net is empty (d2_parsed).
 """
 import json
 import re
@@ -19,7 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from . import config, pullgames
-from .pullfeeds import LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, fetch, me_events, me_rows, me_url, sec, text, uk_rows
+from .pullfeeds import (LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, d2_gone, d2_report, d2_rows, fetch, me_events, me_rows,
+                        me_url, penalties, sec, spells, text, uk_rows)
 from .pulls import MAX_EMPTY, _delayed, _margin, _strength
 
 OUT = ROOT / "live.json"
@@ -50,6 +53,12 @@ def _de(season, day):
             if t and m and len(teams) == 2:
                 yield (m[7], pullgames._local(f"{m[4]}-{m[3]}-{m[2]}", t[1]), *teams, {"home": m[5], "away": m[6]},
                        [f"https://www.penny-del.org/statistik/spieldetails/{m[1]}"])
+
+
+def _d2(season, day):
+    for i, d, t, home, away, *_, u in d2_rows(season):
+        if d == str(day):
+            yield i, pullgames._local(d, t), home, away, {}, [f"{u}/spielbericht", f"{u}/boxscore"]
 
 
 def _ch(season, day):
@@ -113,7 +122,7 @@ def _sp(season, day):
             yield i, start, home, away, {}, [url]
 
 
-GAMES = {"fi": _fi, "me": _me, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
+GAMES = {"fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
          "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "sp": _sp}
 
 
@@ -239,6 +248,64 @@ def me_now(raw, g):
     return {"phase": phase, "clock": t, **({"h": int(head[2]), "a": int(head[3])} if head[2] else {})}
 
 
+def _d2_status(page):
+    """('play' | 'break' | 'ot' | 'so' | 'end', seconds or None) from "3. Drittel (55:02)"; None before the start."""
+    m = re.search(r'game-hero-status[^>]*>(.*?)</div>', page or "", re.S)
+    s = text(m[1]) if m else ""
+    t = re.search(r"\((\d+:\d\d)\)", s)
+    if (p := re.match(r"(\d)\. Drittel", s)):
+        at = sec(t[1]) if t else 1200 * int(p[1])
+        return "break" if at == 1200 * int(p[1]) else "play", at
+    if re.match(r"(Spiel )?beendet", s, re.I):
+        return "end", None
+    if re.match(r"Overtime|Verl", s, re.I):
+        return "ot", sec(t[1]) if t else 3600
+    return ("so", 3900) if re.match(r"Penalty|Shoot", s, re.I) else None
+
+
+def d2_now(raw, g):
+    s = _d2_status(raw[0])
+    score = re.search(r'game-hero-score">\s*(\d+)\s*<span>:</span>\s*(\d+)', raw[0])
+    return {"phase": s[0], "clock": s[1], "h": int(score[1]), "a": int(score[2])} if s and score else None
+
+
+def d2_follow(m, clock, gone, first):
+    """One team's empty net from read to read; m = {clock, gone, on, nets} is kept between them. While the clock moves
+    and the goalie's minutes do not, he is out."""
+    if "clock" not in m:
+        m.update(nets=first, on=False)  # what happened before the first look is an estimate
+    else:
+        dc, du = clock - m["clock"], gone - m["gone"]
+        if dc <= 0 or du > dc + 2:  # a stoppage, or the box score was corrected
+            m.update(clock=clock, gone=gone)
+            return
+        if m["on"]:
+            if du < dc - 2:
+                m["on"], m["nets"][-1][1] = False, m["clock"] + max(du, 0)
+        elif du >= 3:
+            m["on"], start = True, clock - du
+            if m["nets"] and start - m["nets"][-1][1] <= 2:
+                m["nets"][-1][1] = 10 ** 6
+            else:
+                m["nets"].append([start, 10 ** 6])
+    m.update(clock=clock, gone=gone)
+
+
+def d2_parsed(raw, g):
+    goals, pens = d2_report(raw[0])
+    at = _d2_status(raw[1])
+    mem = g.setdefault("nets", {"h": {}, "a": {}})
+    if at and at[0] in ("play", "break") and at[1] and at[1] >= 2400:
+        for s, gone in d2_gone(raw[1], at[1]).items():
+            if gone is not None and gone < 1200:
+                d2_follow(mem[s], at[1], gone, [] if "clock" in mem[s] else spells(
+                    gone, [x[:2] for x in goals], [t for t, w, how in goals if w != s and "EN" in how],
+                    [t for t, w, how in goals if w == s and "EA" in how], s, end=at[1]))
+    goals = [x[:2] for x in goals]
+    return {"goals": goals, "pens": penalties(pens, goals), "empty": {s: [list(x) for x in mem[s].get("nets", [])] for s in "ha"},
+            "end": 10 ** 6}
+
+
 CUP_PHASE = {"one_third": ("play", 1), "break_one": ("break", 1), "two_third": ("play", 2), "break_two": ("break", 2),
              "three_third": ("play", 3), "break_three": ("break", 3), "overtime": ("ot", 4), "penalty": ("so", 4),
              "end": ("end", 3), "end_overtime": ("end", 4), "end_penalty": ("end", 4)}
@@ -276,7 +343,7 @@ def sp_parsed(raw, g):
             "pens": [], "empty": {"h": [], "a": []}, "end": 3600}
 
 
-NOW = {"fi": fi_now, "me": me_now, "de": de_now, "ch": ch_now, "at": hz_now, "dk": hz_now, "se": se_now, "sa": se_now, "cz": cz_now,
+NOW = {"fi": fi_now, "me": me_now, "de": de_now, "d2": d2_now, "ch": ch_now, "at": hz_now, "dk": hz_now, "se": se_now, "sa": se_now, "cz": cz_now,
        "uk": uk_now, "sp": sp_now}
 
 
@@ -300,7 +367,8 @@ def state(lg, g, raw, mem, now=None):
             "score": [0, 0], **g["extra"]}
     if lg in ("se", "sa") and (m := re.search(r"<title>\s*(\S+?)\s+-\s+(\S+)", raw[0])):
         stub["codes"] = [m[1], m[2]]
-    p = {"cz": cz_parsed, "sp": sp_parsed}[lg](raw, g) if lg in ("cz", "sp") else LEAGUES[lg][3](stub, raw)
+    own = {"cz": cz_parsed, "sp": sp_parsed, "d2": d2_parsed}.get(lg)
+    p = own(raw, g) if own else LEAGUES[lg][3](stub, raw)
     goals = [x for x in p["goals"]]
     h, a = s.get("h"), s.get("a")
     if h is None:
@@ -389,6 +457,7 @@ class Live:
                                                          "start": start.isoformat(), "extra": extra, "urls": urls})
             self._say(lg, None) if self.failed.get(lg) else None
         except Exception as e:
+            self.index_at[lg] = now - 3600 + INDEX  # not only in an hour
             self._say(lg, e)
 
     def due(self, now):

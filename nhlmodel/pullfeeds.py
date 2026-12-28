@@ -10,6 +10,7 @@ the final score (such a game is left out of the study). `approx` marks a pull wh
 | Liiga         | liiga.fi JSON                         | empty-net from / to       | pullcoach.py   |
 | Mestis        | mestis.fi play-by-play                | "Goalie pulled" / "in"    | pullcoach.py   |
 | DEL           | penny-del.org play-by-play            | "aus dem Tor" / "ins Tor" | pullcoach.py   |
+| DEL2          | del-2.org report + box score          | goalie's ice time, spells | lineup page    |
 | National L.   | nationalleague.ch JSON                | out / in                  | in the report  |
 | ICE (Austria) | JSON behind ice.hockey's game centre  | off / on                  | in the report  |
 | SHL           | stats.swehockey.se                    | GK Out / GK In            | lineup page    |
@@ -18,6 +19,7 @@ the final score (such a game is left out of the study). `approx` marks a pull wh
 | Elite League  | eliteleague.co.uk events              | "Empty net" / "Incoming"  | lineup page    |
 | Extraliga     | hokej.cz box score + commentary       | goalie's ice time, see cz | in commentary  |
 """
+import base64
 import gzip
 import html
 import json
@@ -601,10 +603,155 @@ def me(g, raw):
     return game(g, goals, empty, penalties(pens, goals), end=end)
 
 
+# ---- Germany, second league ----------------------------------------------------------------------
+D2 = "https://www.del-2.org"
+D2_FULL = 'class="games-info-box'  # below the games of every schedule page
+
+
+def d2_fetch(url, has):
+    """On a busy evening the site sends pages with the middle missing; such a page counts as a failure."""
+    for wait in (3, 10, 0):
+        page = fetch(url)
+        if page is None or has in page:
+            return page
+        time.sleep(wait)
+    raise ValueError(f"page without its content: {url}")
+
+
+def d2_rounds(season):
+    """The rounds of a season that count: regular season, play-offs, play-downs; the newest comes with the page itself."""
+    page = d2_fetch(f"{D2}/spielplan/", D2_FULL) or ""
+    ids = re.findall(rf'value="/spielplan/\?round=(\d+)"[^>]*>\s*{season}/{(season + 1) % 100:02d} – (?:Hauptrunde|Play)', page)
+    now = re.search(r'\?round=(\d+)" selected', page)
+    return [page if now and i == now[1] else d2_fetch(f"{D2}/spielplan/?round={i}", D2_FULL) or "" for i in ids]
+
+
+def d2_rows(season):
+    """(id, day, time, home, away, [goals] or None, 'OT' / 'SO' / '', status, address) of every game."""
+    short = {}  # the play-off pages name the teams only by their letters
+    for page in d2_rounds(season):
+        for t, x in re.findall(r'class="games-team [^>]*title="([^"]*)".*?class="d-md-none">(\w+)<', page, re.S):
+            short[x] = html.unescape(t)
+        for r in page.split('<div class="d-flex align-items-center gap-2 px-3 py-1 border-top">')[1:]:
+            d = re.search(r">\s*(\d\d)\.(\d\d)\.(?:<div[^>]*>(\d\d:\d\d))?", r)
+            m = re.search(r'href="(/spiel/[^"]+_(\d+))"[^>]*>\s*(\w+) – (\w+)\s*</a>', r)
+            score = re.search(r">(\d+):(\d+)(?:<sup[^>]*>(\w+))?", r[m.end():]) if m else None
+            if d and m and m[3] in short and m[4] in short:
+                day = f"{season + (int(d[2]) < 8)}-{d[2]}-{d[1]}"
+                yield (m[2], day, d[3] or "19:30", short[m[3]], short[m[4]], [int(score[1]), int(score[2])] if score else None,
+                       score[3] or "" if score else "", "played" if score and day < f"{date.today()}" else "upcoming", D2 + m[1])
+        for block in re.split(r'<section class="games-day[" ]', page)[1:]:
+            day = re.search(r'data-date="([\d-]+)"', block)[1]
+            for r in re.split(r'<div class="games-row ', block)[1:]:
+                link = re.search(r'href="(/spiel/[^"#?]+_(\d+))"', r)
+                at = re.search(r'games-meta-time">\s*(\d\d:\d\d)', r)
+                teams = [html.unescape(t) for t in re.findall(r'class="games-team games-team-(?:home|away)[^"]*" title="([^"]*)"', r)]
+                score = re.search(r'games-score-value">\s*(\d+)\s*<span class="games-score-sep">:</span>\s*(\d+)', r)
+                extra = re.search(r'games-score-extra">\s*(\w+)', r)
+                if link and at and len(teams) == 2 and all(teams):
+                    yield (link[2], day, at[1], *teams, [int(x) for x in score.groups()] if score else None,
+                           extra[1] if extra else "", re.search(r'data-status="(\w+)"', r)[1], D2 + link[1])
+
+
+def d2_list(season):
+    return [{"id": i, "date": day, "home": h, "away": a, "score": score, "so": extra == "SO", "ot": bool(extra),
+             "urls": [f"{u}/{x}" for x in ("spielbericht", "boxscore", "lineup")]}
+            for i, day, _, h, a, score, extra, status, u in d2_rows(season)
+            if status == "played" and score and extra != "OR"]  # OR: decided at the desk
+
+
+def spells(gone, goals, bare, own, side, end=3600, gap=20, spill=20):
+    """Where was the net empty, when only the seconds it was empty in all are known?   [[from, to]], third period on
+    bare  goals of the opponent into the empty net        own  goals of the side with its own net empty
+    Backwards from the end: such goals end a spell, else a coach pulls while he trails, not right after a goal, and
+    leaves the goalie in once he has conceded into the empty net and is two or more down.
+    Tried on eight leagues whose real times are known (2025/26 and 2026/27): 261 of 272 pulls at three down found, 10 false;
+    the minute is right within 10 s in 68 %, within 30 s in 81 %."""
+    goals = [tuple(x) for x in goals if x[0] <= end]
+    bare = {t for t in bare if 2400 <= t <= end}
+    must = sorted(bare | {t for t in own if 2400 <= t <= end})
+    if gone < (4 if must else 15):
+        return []
+    out, left = [], gone
+    cuts = sorted({t for t, _ in goals if 2400 < t < end})
+    for a, b in reversed(list(zip([2400] + cuts, cuts + [end]))):
+        if left <= 0 or out and b not in must and left < spill:
+            break
+        down = sum(1 if s != side else -1 for t, s in goals if t <= a)
+        if b not in must and (down <= 0 or bare and a >= max(bare) and down > 1):
+            continue
+        need = 6 * sum(x < b for x in must)  # a few seconds for each earlier spell
+        use = min(left - need if need < left else 1,
+                  b - a if b in must and b - a < gap else b - a - (gap if a in cuts else 0))
+        if use > 0:
+            out.append([b - use, b])
+            left -= use
+    if out and left > 0:
+        out[-1][0] = max(2400, out[-1][0] - left)
+    return sorted(out)
+
+
+def d2_report(page):
+    """Goals [(second, side, 'EQ /EN')] and penalties of the play-by-play; the shoot-out is left out."""
+    # an image address is a base32 text that starts with the number of the club's logo
+    def club(x):
+        return base64.b32decode(x + "=" * (-len(x) % 8)).split(b"_")[0]
+    head = re.findall(r'game-hero-team-(home|away)[^>]*>\s*<img src="[^"]*/logo/(\w+)"', page)
+    side = {club(x): s[0] for s, x in head}
+    goals, pens, rows = [], [], []
+    for r in re.findall(r'<article class="timelinerow.*?</article>', page, re.S):
+        m = re.search(r'timelineclock">(.*?)</div>', r, re.S)
+        m = re.fullmatch(r"(?:(\d+)\s*:\s*(\d+)\s+)?(\d+:\d\d)", text(m[1])) if m else None
+        logo = re.search(r'class="img-fluid" src="[^"]*/logo/(\w+)"', r)
+        if m and m[1]:
+            how = re.search(r'text-muted">\(([^)]*)\)', r)
+            rows.append((int(m[1]), int(m[2]), sec(m[3]), how[1] if how else ""))
+        elif m and logo and (p := re.search(r">(\d+)' - <", r)) and club(logo[1]) in side:
+            who = re.search(r'href="(/spieler/[^"]+)"', r)
+            pens.append((side[club(logo[1])], sec(m[3]), int(p[1]), who[1] if who else ""))
+    h = 0
+    for x, _, t, how in sorted(rows):
+        if "GWS" not in how:
+            goals.append((t, "h" if x > h else "a", how))
+        h = x
+    return goals, pens
+
+
+def d2_whole(raw):
+    """Is everything on the pages? If not, the game is left for the next run."""
+    return all(x in (page or "") for x, page in zip(("timelinerow", "tabelle--goalies", "(Coach)"), raw))
+
+
+def d2_gone(page, end):
+    """Seconds each team has played without a goalie up to `end`; None when the box score is not filled in."""
+    tables = re.findall(r'<table id="tabelle--goalies.*?</table>', page or "", re.S)[:2]  # home, away
+    toi = [sum(sec(t) for t in re.findall(r'</a></td><td class="text-center">(\d+:\d\d)</td>', x)) for x in tables]
+    return {s: end - t if t else None for s, t in zip("ha", toi)}
+
+
+def d2(g, raw):
+    """The box score says how long each goalie played, the report which goals fell with a net empty (EN, and EA for the
+    extra attacker), but not when a goalie left: see spells()."""
+    goals, pens = d2_report(raw[0])
+    over = [t for t, *_ in goals if t > 3600]
+    end = 3600 if not g["ot"] else over[-1] if over and not g["so"] else 3900
+    gone, empty = d2_gone(raw[1], end), {}
+    for s in "ha":
+        n = gone.get(s)
+        # more than 8 minutes is a change of goalies never written down
+        empty[s] = spells(n, [x[:2] for x in goals], [t for t, w, how in goals if w != s and "EN" in how],
+                          [t for t, w, how in goals if w == s and "EA" in how], s) if n and n <= 480 else []
+    staff = re.split(r'bg-light fw-bold">', (raw[2] or "").split("<span>Coaches</span>")[-1].split("<span>Offizielle")[0])[1:3]
+    coach = [next(iter(re.findall(r">([^<>]+)<span[^>]*>\(Coach\)", x)), None) for x in staff]
+    return game(g, [x[:2] for x in goals], empty, penalties(pens, [x[:2] for x in goals]),
+                [html.unescape(c) if c else None for c in coach] if len(coach) == 2 else (None, None), end, True)
+
+
 LEAGUES = {
     "fi": ("Liiga", "Finland", fi_list, fi),
     "me": ("Mestis", "Finland", me_list, me),
     "de": ("DEL", "Germany", de_list, de),
+    "d2": ("DEL2", "Germany", d2_list, d2),
     "ch": ("National League", "Switzerland", ch_list, ch),
     "at": ("ICE Hockey League", "Austria", lambda s: _hz_list("icehl.hokejovyzapis.cz", s), hz),
     "se": ("SHL", "Sweden", se_list, se),
@@ -637,7 +784,7 @@ def collect(league, season, log=print, reparse=False):
         # reports get corrected in the first days: read those again
         if not p.exists() or (not reparse and g["date"] >= recent):
             raw = [fetch(u) for u in g["urls"]]
-            if raw[0] is None:
+            if raw[0] is None or league == "d2" and not d2_whole(raw):
                 return None
             p.write_bytes(gzip.compress(json.dumps(raw, ensure_ascii=False).encode("utf-8")))
         raw = json.loads(gzip.decompress(p.read_bytes()))
