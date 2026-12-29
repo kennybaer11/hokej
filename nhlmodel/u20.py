@@ -34,6 +34,14 @@ faceoff. A player whose line does not fit his price (or who changed line) may be
 - Results: hockey.com box scores (overtime counts, shootout does not; not in the game lineup = void). The site can take
   days to add the lineup: until then a player counts as dressed unless our official line-up or void.json
   ({"start|player": reason}) says otherwise, the report marks him 'not confirmed', and it is redone every time.
+- Form (form.csv, since 29 Dec 2026, a separate test, not picks): the price says how good the market thinks a player
+  is; what he has scored in his games here (warm-ups included) corrects it: fair mu = (points + 12 x market mu) /
+  (games + 12). Logged once per player and side, from 12 h before the game, when he has 3+ games and EV >= 5% at the
+  best price (kind 'form'), or when one book alone is 5%+ above the no-vig price of all of them (kind 'gap').
+  On the first 10 games (377 priced players) this beat the prices in 8 (log loss .561 against .570); replayed at EV 5%+,
+  '1+ point' won 9 of 16 (5.1 to break even, 3 of them 'gap'), 'no point' 8 of 13 (5.4). The 12 was chosen on those same
+  games, so only games from 29 Dec on count. A team's own scoring and its opponent's conceding showed nothing clear: both
+  are written down (team_pts, opp_pts, points per game) but not used. The books hardly ever differ (1 of 207 by 5%).
 Nothing goes to Telegram or betken. The weights are a guess and the sample will be small.
 Files in data/u20/: prices.csv (Betano), prices_fortuna.csv, lines.csv, picks.csv, results.csv, games.json, u20.log
 """
@@ -60,6 +68,8 @@ PRAGUE = ZoneInfo("Europe/Prague")
 DIR = DATA / "u20"
 PRICES, LINES, PICKS, RESULTS = (DIR / f"{n}.csv" for n in ("prices", "lines", "picks", "results"))
 PRICES_F, SOURCES, FLAGS = DIR / "prices_fortuna.csv", DIR / "sources.csv", DIR / "flags.csv"
+FORM = DIR / "form.csv"
+FORM_GAMES, FORM_WEIGHT, FORM_EV, FORM_FROM = 3, 12, 0.05, timedelta(hours=12)
 PP_UNITS, VOID = DIR / "pp_units.json", DIR / "void.json"
 ROLE_UP, ROLE_DOWN, HELD = 1.4, 0.7, 0.97
 FORTUNA_EVERY, ONE_SIDED_MARGIN = timedelta(hours=1), 1.08
@@ -81,6 +91,7 @@ TEAMS = {"CZE": ("cesko", "Czechia"), "NOR": ("norsko", "Norway"), "SWE": ("sved
 ENGLISH = {**{v[1].lower(): k for k, v in TEAMS.items()}, "usa": "USA", "czech republic": "CZE", "united state": "USA"}
 PICK_FIELDS = ["logged_at", "start", "game", "team", "player", "slot", "prev_slot", "side", "book", "price",
                "p_est", "p_market", "ev", "role_mu", "market_mu", "pp_points", "lines", "pp_unit"]
+FORM_FIELDS = PICK_FIELDS + ["kind", "games", "points", "team_pts", "opp_pts"]
 END = datetime(2027, 1, 7, tzinfo=PRAGUE)
 
 
@@ -580,6 +591,105 @@ def check(g, lines, offers, now, pp, fortuna=None, state=None, projected=None):
     return seen, new
 
 
+# ---------------- form ----------------
+def team_players():
+    """{team: names} from every line-up read here."""
+    out = {t: set() for t in TEAMS}
+    for r in read(LINES):
+        out[r["team"]].add(r["player"])
+    return out
+
+
+def form_history(results, before):
+    """Finished games before `before`, oldest first, each with its points per team."""
+    names, hist = team_players(), []
+    for g in sorted((g for g in results.values() if g["final"]), key=lambda g: g["start"]):
+        if datetime.fromisoformat(g["start"]) >= before:
+            continue
+        by = dict.fromkeys(g["teams"], 0)
+        for n, v in g["points"].items():
+            t = [t for t in g["teams"] if match(n, sorted(names[t]))]
+            if len(t) == 1:
+                by[t[0]] += v
+        hist.append({**g, "by_team": by})
+    return hist
+
+
+def form_rows(g, prices, lines, hist, names):
+    """One row per player and side with a price. prices = {name: {book: [over, under]}}, lines = today's {team: {player: ...}}."""
+    rows, teams = [], g["game"].split("-")
+    mean = lambda x: round(statistics.mean(x), 1) if x else ""  # noqa: E731
+    for name, books in prices.items():
+        t = [t for t in teams if match(name, sorted(names[t] | set(lines.get(t, {}))))]
+        if len(t) != 1:
+            continue
+        t, opp = t[0], next(x for x in teams if x != t[0])
+        who = match(name, list(lines.get(t, {})))
+        if lines.get(t) and not who:
+            continue  # not in today's line-up
+        p = [(1 / o) / (1 / o + 1 / u) for o, u in books.values() if o and u] or [1 / o / ONE_SIDED_MARGIN for o, u in books.values() if o]
+        if not p:
+            continue
+        mu = -math.log(1 - statistics.mean(p))
+        games, points = 0, 0
+        for h in hist:
+            if t in h["teams"]:
+                scored = match(name, list(h["points"]))
+                if scored or len(h["lineup"]) < 30 or match(name, h["lineup"]):
+                    games, points = games + 1, points + h["points"].get(scored, 0)
+        fair = (points + FORM_WEIGHT * mu) / (games + FORM_WEIGHT)
+        slot = lines[t][who] if who else ("", "", 0)
+        for i, side in enumerate(("over", "under")):
+            q = [(v[i], b) for b, v in books.items() if v[i]]
+            if not q:
+                continue
+            price, book = max(q)
+            pf, pm = (1 - math.exp(-fair), 1 - math.exp(-mu)) if side == "over" else (math.exp(-fair), math.exp(-mu))
+            rows.append({"game": g["game"], "team": t, "player": who or name, "slot": slot[0], "side": side, "book": book, "price": price,
+                         "p_est": round(pf, 4), "p_market": round(pm, 4), "ev": round(pf * price - 1, 4), "role_mu": round(fair, 3),
+                         "market_mu": round(mu, 3), "lines": "single" if slot[1] == "disputed" else slot[1],
+                         "gap": round(pm * price - 1, 4) if len(books) > 1 else -1, "games": games, "points": points,
+                         "team_pts": mean([h["by_team"][t] for h in hist if t in h["teams"]]),
+                         "opp_pts": mean([h["by_team"][next(x for x in h["teams"] if x != opp)] for h in hist if opp in h["teams"]])})
+    return rows
+
+
+def form_kind(r):
+    if r["side"] == "over" and r["price"] > MAX_OVER:
+        return None
+    if r["gap"] >= FORM_EV:
+        return "gap"
+    return "form" if r["games"] >= FORM_GAMES and r["ev"] >= FORM_EV else None
+
+
+def form_check(g, lines, offers, now, fortuna, results):
+    """Log the form test's bets for one game (once per player and side)."""
+    if g["start"] - now > FORM_FROM or not results:
+        return []
+    prices = {}
+    for n, v in offers.items():
+        q = next(([q["over"], q["under"]] for q in v if float(q["point"]) == .5), None)
+        if q:
+            prices[n] = {"betano": q}
+    for n, v in manual(g["game"], now).items():
+        prices.setdefault(match(n, list(prices)) or n, {}).update(v)
+    for n, over in (fortuna or {}).items():
+        prices.setdefault(match(n, list(prices)) or n, {})["fortuna"] = [over, None]
+    start = f"{g['start']:%Y-%m-%d %H:%M}"
+    done = [r for r in read(FORM) if r["start"] == start]
+    new = []
+    for r in form_rows(g, prices, lines, form_history(results, g["start"]), team_players()):
+        kind = form_kind(r)
+        if kind and not match(r["player"], sorted({x["player"] for x in done if x["team"] == r["team"] and x["side"] == r["side"]})):
+            new.append({k: r.get(k, "") for k in FORM_FIELDS} | {"logged_at": f"{now:%Y-%m-%d %H:%M}", "start": start, "kind": kind})
+    if new:
+        append(FORM, new, FORM_FIELDS)
+    for r in new:
+        log(f"U20 {r['kind'].upper()} TEST {g['game']} {r['player']} ({r['team']} {r['slot'] or '-'}, {r['points']} points in {r['games']} games) "
+            f"{'1+ point' if r['side'] == 'over' else 'no point'} @ {r['price']} {r['book']}, est {r['p_est']:.0%}, EV {r['ev']:+.0%}")
+    return new
+
+
 # ---------------- settle ----------------
 def settle(results, quiet=False, path=None):
     picks, prices, out = read(path or PICKS), read(PRICES), []
@@ -612,8 +722,9 @@ def settle(results, quiet=False, path=None):
             p.update(close_price=c, clv=round(float(p["price"]) / c - 1, 4))
         out.append(p)
     if out:
-        with open(path.with_name("flags_results.csv") if path else RESULTS, "w", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, PICK_FIELDS + ["status", "pts", "profit", "close_price", "clv"], restval="", extrasaction="ignore")
+        with open(path.with_name(path.stem + "_results.csv") if path else RESULTS, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, (FORM_FIELDS if path == FORM else PICK_FIELDS) + ["status", "pts", "profit", "close_price", "clv"],
+                               restval="", extrasaction="ignore")
             w.writeheader()
             w.writerows(out)
     if not quiet:
@@ -622,7 +733,7 @@ def settle(results, quiet=False, path=None):
                 x = [p for p in out if p["side"] == side and (p.get("lines") or "single") == tag]
                 d = [p for p in x if p["status"] in ("win", "loss")]
                 if x:
-                    log(f"U20 {'flags' if path else 'paper'} {side}, lines {tag}: {len(x)} logged, {len(d)} settled, "
+                    log(f"U20 {path.stem if path else 'paper'} {side}, lines {tag}: {len(x)} logged, {len(d)} settled, "
                         f"{sum(p['status'] == 'win' for p in d)} won, {sum(p['profit'] for p in d):+.2f}u")
     return out
 
@@ -741,6 +852,10 @@ def one_round(bt, now, pp, state, fo):
                 continue
         fx = fo.get("offers", {}).get((g["game"], g["start"]), {})
         seen, new = check(g, lines, offers[g["game"]], now, pp, fx, state, projected)
+        try:
+            form_check(g, lines, offers[g["game"]], now, fx, state["results"])
+        except Exception as e:  # a test: it must not stop the reader
+            log(f"form check failed: {e!r}")
         log(f"{g['game']} {g['start']:%H:%M}: betano {len(offers[g['game']])} players, fortuna {len(fx)}, lines "
             + (", ".join(f"{t} {'official' if any(o for _, o, _ in v) else '+'.join(n for n, _, _ in v)}" for t, v in sources.items() if v) or "not out") + ", "
             f"{seen} compared, {len(new)} new picks")
@@ -753,6 +868,7 @@ def main():
     if "--report" in sys.argv:
         res = update_results(now)
         settle(res, path=FLAGS)
+        settle(res, path=FORM)
         for p in settle(res):
             print(f"{p['start']} {p['game']} {p['player']:26s} {p['slot']} {p['side']:5s} @{float(p['price']):5.2f} {p['book']:6s} "
                   f"EV {float(p['ev']):+.0%} close {p['close_price'] or '-'} {p['status']} {p['pts']}{' (not confirmed that he played)' if p.get('unsure') else ''}")
@@ -778,6 +894,7 @@ def main():
                 res = update_results(now)
                 settle(res)
                 settle(res, path=FLAGS)
+                settle(res, path=FORM)
                 state["results"] = res
                 pp = defaultdict(int)
                 for r in res.values():
