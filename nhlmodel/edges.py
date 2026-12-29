@@ -340,3 +340,51 @@ def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev, log=None):
                         "ev": round(r["ev"], 4), "reason": reason, "lines_updated": lines_updated or "",
                         "stake": r["stake"]})
     return new
+
+
+# ---------------- tips whose reason is gone ----------------
+CANCELLED = DATA / "paper_cancelled.csv"  # tips already called off; they stay in paper_bets.csv and count in the results
+CANCEL_FIELDS = ["at", "event_id", "player_id", "side", "point", "logged_at", "player", "why"]
+CANCEL_ROLE = MIN_ROLE / 2  # a tip is called off when less than this is left of the role change it was logged for.
+# Replay of 15-28 Dec 2026: 6 of 83 tips fell that low before faceoff (all to 0.006 or less), no other went below MIN_ROLE.
+
+
+def lost_reason(proj_rows, event_id, team, unmatched=()):
+    """Logged tips of `team` in this game that its new lineup no longer supports, not called off yet: the player is not
+    in the lineup, or his role is back to about his usual one. Judged by the role alone, so it needs no prices.
+    unmatched: names in the report that were not recognised - such a player is not taken for missing."""
+    if not PAPER.exists():
+        return []
+    from .books import name_key
+    from .settle import _voided, is_voided
+    key = lambda r: tuple(r[k] for k in ("event_id", "player_id", "side", "point", "logged_at"))  # noqa: E731
+    done = set()
+    if CANCELLED.exists():
+        with open(CANCELLED, encoding="utf-8", newline="") as f:
+            done = {key(r) for r in csv.DictReader(f)}
+    with _paper_lock, open(PAPER, encoding="utf-8", newline="") as f:
+        void = _voided()
+        tips = [r for r in csv.DictReader(f) if r["event_id"] == event_id and r["team"] == team
+                and key(r) not in done and not is_voided(r, void)]
+    by_id = {str(r["id"]): r for r in proj_rows}
+    odd = {word for n in unmatched for word in name_key(n)}
+    out = []
+    for t in tips:
+        r = by_id.get(t["player_id"])
+        if r is None:
+            if len(by_id) >= 16 and not name_key(t["player"].split()[-1]) & odd:  # fewer: a half-filled report
+                out.append(dict(t, why="out"))
+            continue
+        role = r["lines"]["p1"] - r["base"]["p1"]
+        if (role if t["side"] == "over" else -role) < CANCEL_ROLE:
+            out.append(dict(t, why="role"))
+    return out
+
+
+def mark_cancelled(tips):
+    new = not CANCELLED.exists()
+    with open(CANCELLED, "a", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, CANCEL_FIELDS, extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerows(dict(t, at=datetime.now().isoformat(timespec="seconds")) for t in tips)

@@ -7,6 +7,7 @@ compared with the previous one. Polling of a team stops when its game starts; a 
 odds snapshot is taken shortly before faceoff (for closing-line value in step 4).
 """
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -366,6 +367,11 @@ class Watcher:
         best = []
         if changes and not tonight:
             lines.append("  (not tonight's lines yet - no prices checked, no picks)")
+        if changes and tonight and not manual:
+            try:  # before the prices are read: a tip whose reason is gone can't wait for them
+                call_off(rows, game, team, changes, meta["unmatched"], lines.append)
+            except Exception as e:
+                lines.append(f"  tip check failed: {e!r}")
         if changes and tonight and not manual and self.has_prices():
             try:
                 notes, erows = self.game_edges(game, "change")
@@ -583,17 +589,54 @@ import threading as _threading  # noqa: E402
 _mm_lock = _threading.Lock()  # the clipboard thread logs too
 
 
+def bet_text(side, point):
+    n = int(float(point) + 0.5)
+    if side == "over":
+        return f"{n}+ bod" if n == 1 else f"{n}+ body"
+    return "bez bodu" if n == 1 else f"max {n - 1} bod" if n == 2 else f"max {n - 1} body"
+
+
+def cancel_text(tips, game, changes):
+    """Short Telegram message: one block per tip that the new lineup called off."""
+    import html
+    e, out = html.escape, []
+    for t in tips:
+        own = next((c.split(": ", 1)[1] for c in changes if c.startswith(f"MOVE {t['player']}: ")), "")
+        own = re.sub(r" \(with [^)]*\)", "", own).replace("->", "→")
+        own = own.replace("→ -", "→ bez PP")
+        moved = [x for x in own.split("; ") if x and x.split(" → ")[0] != x.split(" → ")[-1]]
+        why = ("není v sestavě" if t["why"] == "out" else
+               "nová sestava " + ", ".join(moved) if moved else "změna sestavy, důvod tipu zmizel")
+        out.append(f"❌ <b>{e(t['player'])}</b> {e(bet_text(t['side'], t['point']))} – tip už neplatí\n{e(why)}\n"
+                   f"{e(game['home'])} - {e(game['away'])} {_local(game['start'])}")
+    return "\n\n".join(out)
+
+
+def call_off(rows, game, team, changes, unmatched, log=print):
+    """Telegram message for logged tips the team's new lineup no longer supports (edges.lost_reason), once per tip.
+    The tip itself stays logged and counts in the results."""
+    if _utc(game["start"]) <= datetime.now(timezone.utc):
+        return []
+    tips = edges.lost_reason(rows, _event(game)["id"], team, unmatched)
+    key = lambda t: "cancel|" + "|".join(t[k] for k in ("event_id", "player_id", "side", "point", "logged_at"))  # noqa: E731
+    mine = sync.claim([key(t) for t in tips])
+    tips = [t for t in tips if key(t) in mine]
+    if not tips:
+        return []
+    from .report import telegram
+    log("  tip no longer valid: " + ", ".join(f"{t['player']} {t['side']} {t['point']} ({t['why']})" for t in tips))
+    if telegram(cancel_text(tips, game, changes), log):
+        edges.mark_cancelled(tips)
+    return tips
+
+
 def picks_text(rows, game, min_ev=edges.MIN_EV):
     """Short Telegram message: one block per new paper pick."""
     import html
     e = html.escape
     out = []
     for r in rows:
-        n = int(r["point"] + 0.5)
-        if r["side"] == "over":
-            bet = f"{n}+ bod" if n == 1 else f"{n}+ body"
-        else:
-            bet = "bez bodu" if n == 1 else f"max {n - 1} bod" if n == 2 else f"max {n - 1} body"
+        bet = bet_text(r["side"], r["point"])
         name = e(BOOK_NAMES.get(r["book"], r["book"]))
         url = books.match_link(r["book"], game["home"], game["away"])
         book = f'<a href="{e(url)}">{name}</a>' if url else name

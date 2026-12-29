@@ -120,7 +120,9 @@ only by the machine that claimed it first, so nothing is tipped twice.
 Telegram messages use the same bot and chat as the football, tennis and CS2 tips, with 🏒 in front.
 Only new paper picks are sent (from the watcher and from `paste`), one short block each: player,
 bet, price and book, **stake** (Vklad N/10, tenths of a unit), EV, game, and **min**, the lowest price that still has 3% value (if the price
-has dropped, bet only at or above it). Line changes without a pick go to `data/alerts.log` only.
+has dropped, bet only at or above it). When a newer lineup takes away the reason for a logged tip before the game (the
+player is out, or his role is back to about his usual one), one more message says the tip no longer holds (❌); it is
+sent once, noted in `data/paper_cancelled.csv`, and the tip still counts in the results. Line changes without a pick go to `data/alerts.log` only.
 
 The book name links to the match page (Fortuna and Betano: saved in `data/odds/links.json` when
 they are read; the link is used for 36 hours) or else to the book's NHL page (Sazkabet, Chance).
