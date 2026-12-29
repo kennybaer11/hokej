@@ -8,6 +8,8 @@ For every row in data/paper_bets.csv:
     If the closing market quotes both sides, the no-vig closing probability also gives
     'EV at close' = pick price x p_close - 1, the best single estimate of a pick's true edge.
 Flat 1-unit stakes. Output: data/paper_results.csv and a printed summary.
+When the NHL corrects a goal or assist later (ingest.reread), a settled pick follows; every such change is kept with the
+old result in data/tip_corrections.csv. A bookmaker may well leave its own settlement as it was.
 """
 import csv
 import json
@@ -20,6 +22,7 @@ from .odds import offers as odds_api_offers
 
 PAPER = DATA / "paper_bets.csv"
 RESULTS = DATA / "paper_results.csv"
+CORRECTED = DATA / "tip_corrections.csv"
 VOIDED = DATA / "paper_void.csv"  # picks withdrawn by hand (a rule bug let them through): event_id, player_id, side, point, why
 
 
@@ -183,7 +186,26 @@ FIELDS_OUT = ["status", "pts", "profit", "close_price", "clv", "close_p_novig", 
               "close_min_before", "mkt_close_p", "ev_at_mkt_close"]
 
 
-def settle():
+def _corrections(out, voided):
+    """The picks settled before whose points are different now: [row for CORRECTED]."""
+    try:
+        with open(RESULTS, encoding="utf-8", newline="") as f:
+            old = {r["key"]: r for r in csv.DictReader(f)}
+    except (OSError, KeyError):
+        return []
+    rows = []
+    for r in out:
+        o = old.get(r["key"])
+        if o and o["status"] in ("win", "loss", "void") and r["status"] != "pending" and o["pts"] != str(r["pts"]) \
+                and not is_voided(r, voided):
+            rows.append({"at": f"{datetime.now():%Y-%m-%dT%H:%M:%S}", "key": r["key"], "commence": r["commence"], "player": r["player"],
+                         "side": r["side"], "point": r["point"], "price": r["price"], "old_pts": o["pts"], "pts": r["pts"],
+                         "old_status": o["status"], "status": r["status"], "old_profit": o["profit"], "profit": r["profit"]})
+    return rows
+
+
+def settle(log=None):
+    """`log` gets a line for every settled pick the NHL's corrections changed."""
     if not PAPER.exists():
         return []
     with open(PAPER, encoding="utf-8", newline="") as f:
@@ -213,6 +235,17 @@ def settle():
         r["mkt_close_p"] = "" if mc is None else round(mc, 4)
         r["ev_at_mkt_close"] = "" if mc is None else round(price * mc - 1, 4)
         out.append(r)
+    fixed = _corrections(out, voided)
+    if fixed:
+        head = not CORRECTED.exists()
+        with open(CORRECTED, "a", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, list(fixed[0]))
+            if head:
+                w.writeheader()
+            w.writerows(fixed)
+        for r in fixed if log else ():
+            log(f"  NHL correction: {r['player']} {r['side']} {r['point']} @ {r['price']}: {r['old_pts'] or '-'} -> {r['pts']} points, "
+                + (f"{r['old_status']} -> {r['status']}" if r["old_status"] != r["status"] else f"still a {r['status']}"))
     with open(RESULTS, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, list(rows[0].keys()) if rows else FIELDS_OUT)
         w.writeheader()

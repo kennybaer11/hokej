@@ -57,7 +57,11 @@ class Watcher:
         self.day = day or nhl_today()
         self.threshold, self.min_ev, self.log = threshold, min_ev, log
         if update:
-            ingest.update([ingest.current_season()], log=lambda *a: None)
+            fixed = ingest.update([ingest.current_season()], log=lambda *a: None)
+            if fixed:
+                log("The NHL changed points after the game: " + "; ".join(fixed))
+                from . import publish
+                publish.safe_push(log=log)  # settles all picks again, says which of them changed
         self.games = ingest.load_games()
         self.model = Model(self.games)
         self.dir = LINES / self.day
@@ -871,8 +875,9 @@ def settle_due(settled, log=print):
                and datetime.fromisoformat(r["commence"].replace("Z", "+00:00")) < cut]
         if not due:
             return
-        ingest.update([ingest.current_season()], log=lambda *a: None, again=False)
-        out = settle.settle()
+        ingest.update([ingest.current_season()], log=lambda *a: None,
+                      again=sync.ROLE == "backup")  # the server's saved games can be days old: no older points over the laptop's
+        out = settle.settle(log)
         new = [r for r in out if r["status"] in ("win", "loss", "void") and _pick_key(r) not in settled]
         settled.update(_pick_key(r) for r in out if r["status"] in ("win", "loss", "void"))
         if not new:

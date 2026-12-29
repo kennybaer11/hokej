@@ -99,7 +99,7 @@ def push(rows=None, log=print):
     except ImportError:
         log("publish: psycopg not installed (py -m pip install \"psycopg[binary]\") - skipped")
         return None
-    rows = settle.settle() if rows is None else rows
+    rows = settle.settle(log) if rows is None else rows
     if sync.ROLE == "backup":  # it has only the last days' prices: older tips would lose their closing price
         cut = datetime.now(timezone.utc) - timedelta(days=sync.KEEP_DAYS)
         rows = [r for r in rows if settle._ts(r["commence"]) > cut]

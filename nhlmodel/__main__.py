@@ -14,7 +14,8 @@ from .watch import Watcher, clip_watch, paste, scan
 def cmd_update(a):
     cur = ingest.current_season()
     prev = f"{int(cur[:4]) - 1}{cur[:4]}"
-    ingest.update(a.seasons or [prev, cur], workers=a.workers)
+    for x in ingest.update(a.seasons or [prev, cur], workers=a.workers, everything=a.recheck):
+        print("  " + x)
 
 
 def cmd_lines(a):
@@ -105,7 +106,7 @@ def cmd_paste(a):
 def cmd_results(a):
     if not a.no_update:
         ingest.update([ingest.current_season()], log=lambda *x: None)
-    rows = settle.settle()
+    rows = settle.settle(print)
     settle.report(rows)
     if rows:
         print(f"\nDetails: {settle.RESULTS}")
@@ -185,6 +186,7 @@ def main(argv=None):
     p = sub.add_parser("update", help="download + process completed games")
     p.add_argument("--seasons", nargs="*", help="e.g. 20252026 20262027 (default: previous + current)")
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--recheck", action="store_true", help="read the goals and assists of every game again (NHL corrections)")
     p.set_defaults(f=cmd_update)
     p = sub.add_parser("lines", help="lines a team used in its last game, as an editable lineup JSON")
     p.add_argument("team")

@@ -197,6 +197,11 @@ counts as a situation and how the chance for the next game is worked out is desc
 
 ## Paper trading (step 4)
 
+The NHL sometimes changes who scored or assisted after a game (3 of 625 games by 29 Dec 2026). Goals and assists of the
+last three days are therefore read again at each new day (`ingest.reread`), and a settled pick follows. Every pick changed
+this way is in the watcher's log and, with its old result, in `data/tip_corrections.csv`; the bookmaker may have settled it
+on the first version. `py -m nhlmodel update --recheck` checks every game of the last two seasons once.
+
 Run it for 4–6 weeks before betting real money. Daily routine:
 
 1. **Evening (before ~01:00):** start the watcher and leave it running through the last faceoff.

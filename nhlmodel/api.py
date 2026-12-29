@@ -54,6 +54,21 @@ def play_by_play(game_id):
     return get_json(f"{WEB}/gamecenter/{game_id}/play-by-play", RAW / "pbp" / f"{game_id}.json")
 
 
+def play_by_play_again(game_id):
+    """The play-by-play once more: the NHL sometimes changes who scored or assisted after the game. The new one is kept
+    only when it is whole (final, its goals add up to the score); else, and when nothing changed, the old one stays."""
+    path = RAW / "pbp" / f"{game_id}.json"
+    old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    new = get_json(f"{WEB}/gamecenter/{game_id}/play-by-play")
+    goals = sum(p.get("typeDescKey") == "goal" and p["periodDescriptor"]["periodType"] != "SO" for p in new.get("plays", []))
+    shootout = (new.get("gameOutcome") or {}).get("lastPeriodType") == "SO"
+    if new.get("gameState") not in ("OFF", "FINAL") or goals + shootout != new["homeTeam"]["score"] + new["awayTeam"]["score"]:
+        return old or play_by_play(game_id)
+    if new != old:
+        write_json(path, new)
+    return new
+
+
 def shifts(game_id, pbp=None):
     """Shift chart in the stats-API shape. Falls back to the HTML TOI reports, because the
     JSON endpoint is empty for a large share of games."""

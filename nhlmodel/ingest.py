@@ -2,7 +2,8 @@
 
 A game is processed as soon as it is final, so that tips are settled the same night. The NHL's shift list is
 often cut short at that time, so the shifts are read again SETTLED_H hours after the start and the game is
-processed anew (reread, called before the model is fitted)."""
+processed anew (reread, called before the model is fitted). The goals and assists are read again then too, and daily
+for RECENT_D days, because the NHL corrects some of them; what changed is returned, and settle.py logs the tips it changes."""
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,7 +14,7 @@ from .process import process_game
 
 SETTLED_H = 6    # hours after the start; lists read 4+ hours after it were whole (Dec 2026)
 RECENT_D = 3     # games this young are read again even when nothing looks missing
-RETRY_H = 12     # a game still cut short is tried again after this long
+RETRY_H = 12     # a game still cut short, or a young one's goals and assists, are read again after this long
 
 
 def current_season(today=None):
@@ -41,8 +42,8 @@ def season_games(season):
     return out
 
 
-def _fetch_and_process(game_id, shifts=api.shifts):
-    pbp = api.play_by_play(game_id)
+def _fetch_and_process(game_id, shifts=api.shifts, pbp=None):
+    pbp = pbp or api.play_by_play(game_id)
     g = process_game(pbp, shifts(game_id, pbp))
     if g is None:
         return game_id, False
@@ -58,9 +59,34 @@ def cut_short(g):
     return length < 3600 or sum(map(total, g["players"])) / length / 2 < 4.5
 
 
-def reread(games, workers=4, log=print):
-    """Read the shifts of games processed too early once more and process them anew. games: season_games()."""
-    now, due = time.time(), []
+def _points(g):
+    return {p["id"]: (p["name"], p["team"], p["g"], p["pts"]) for p in g["players"]}
+
+
+def changed_points(old, new):
+    """[text] of the players whose goals or points differ between two versions of a processed game."""
+    a, b = _points(old), _points(new)
+    out = []
+    for i in sorted({*a, *b}):
+        name, team, *_ = b.get(i) or a[i]
+        was, now = (x[i][2:] if i in x else (0, 0) for x in (a, b))
+        if was != now:
+            out.append(f"{old['date']} {old['away']}@{old['home']} {name} ({team}): {was[0]} G {was[1]} P -> {now[0]} G {now[1]} P")
+    return out
+
+
+def _again(gid, with_shifts):
+    path = api.PROCESSED / f"{gid}.json"
+    old = json.loads(path.read_text(encoding="utf-8"))
+    pbp = api.play_by_play_again(gid)
+    good = _fetch_and_process(gid, api.shifts_again if with_shifts else api.shifts, pbp)[1]
+    return good, changed_points(old, json.loads(path.read_text(encoding="utf-8")))
+
+
+def reread(games, workers=4, log=print, everything=False):
+    """Read games processed too early once more and process them anew; for some days the goals and assists daily.
+    games: season_games(); everything: the goals and assists of all of them. Returns the changed points as text."""
+    now, due, fixed = time.time(), {}, []
     for gid, start in games:
         path, settled = api.PROCESSED / f"{gid}.json", start + SETTLED_H * 3600
         if now < settled or not path.exists():
@@ -69,21 +95,27 @@ def reread(games, workers=4, log=print):
         early = built < settled
         if (early and now - start < RECENT_D * 86400
                 or (early or now - built > RETRY_H * 3600) and cut_short(json.loads(path.read_text(encoding="utf-8")))):
-            due.append(gid)
+            due[gid] = True
+        elif everything or now - start < RECENT_D * 86400 and now - built > RETRY_H * 3600:
+            due[gid] = False  # its shifts are whole
     done = 0
     with ThreadPoolExecutor(workers) as ex:
-        futs = {ex.submit(_fetch_and_process, gid, api.shifts_again): gid for gid in due}
+        futs = {ex.submit(_again, gid, s): gid for gid, s in due.items()}
         for f in as_completed(futs):
             try:
-                done += f.result()[1]
+                good, diff = f.result()
+                done += good
+                fixed += diff
             except Exception as e:  # the old file stays; tried again next time
-                log(f"  error: shifts of {futs[f]} again: {e}")
+                log(f"  error: {futs[f]} again: {e}")
     if due:
-        log(f"shifts read again: {done} of {len(due)} games")
+        log(f"read again: {done} of {len(due)} games, {sum(due.values())} with shifts, {len(fixed)} changes of points")
+    return sorted(fixed)
 
 
-def update(seasons, workers=4, log=print, again=True):
-    """again=False: only the new games, for settling tips quickly."""
+def update(seasons, workers=4, log=print, again=True, everything=False):
+    """again=False: only the new games, for settling tips quickly. Returns the points the NHL has changed (reread)."""
+    fixed = []
     for season in seasons:
         games = season_games(season)
         todo = [gid for gid, _ in games if not (api.PROCESSED / f"{gid}.json").exists()]
@@ -103,7 +135,8 @@ def update(seasons, workers=4, log=print, again=True):
                     log(f"  {n}/{len(todo)}")
         log(f"{season}: processed {ok}, skipped {missing} (no shift data yet / errors)")
         if again:
-            reread(games, workers, log)
+            fixed += reread(games, workers, log, everything)
+    return fixed
 
 
 def load_games():
