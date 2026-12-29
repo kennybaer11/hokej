@@ -6,7 +6,7 @@ played today included. Team names are spelled as in the game reports (pullfeeds.
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from .api import WEEK
@@ -122,7 +122,8 @@ def _nh(season, days):
                 yield _utc(g["startTimeUTC"]), NHL_NAME[g["homeTeam"]["abbrev"]], NHL_NAME[g["awayTeam"]["abbrev"]]
 
 
-AH_ZONE = {"E": "America/New_York", "C": "America/Chicago", "M": "America/Denver", "A": "America/Denver", "P": "America/Los_Angeles"}
+# hours from UTC as the report names them: Alberta (ABT), Manitoba (CDT) and British Columbia (PCT) no longer turn the clock back
+AH_ZONE = {"EST": -5, "EDT": -4, "CST": -6, "CDT": -5, "MST": -7, "MDT": -6, "ABT": -6, "PST": -8, "PDT": -7, "PCT": -7}
 
 
 def _ah(season, days):
@@ -135,7 +136,7 @@ def _ah(season, days):
             day = f"{season + (m < 8)}-{m:02d}-{int(n):02d}"
         elif day:
             away, home, t, zone = re.fullmatch(r"(.+?) at (.+) - (\d+:\d\d [AP]M) (\w+)", text(b)).groups()
-            where = ZoneInfo("America/Phoenix" if home == "Tucson" else AH_ZONE[zone[0]])
+            where = timezone(timedelta(hours=AH_ZONE[zone]))
             yield (_local(day, f"{datetime.strptime(t, '%I:%M %p'):%H:%M}", where).astimezone(PRAGUE),
                    AH_NAME.get(home, home), AH_NAME.get(away, away))
 

@@ -957,18 +957,17 @@ def ah_list(season):
     return [known[i] for i in sorted(known)]
 
 
-def ah_spells(gone, goals, bare, own, side):
+def ah_spells(gone, goals, bare, own, side, end=3600):
     """spells(), but a short absence without a goal while the net was empty is no pull: here the goalie's minutes also
     leave out delayed penalties. Tried on 1,723 NHL games with exact times, such cases were wrong 16 times in 20.
     More than 8 minutes is a change of goalies never written down."""
     if not 0 < gone <= 480 or gone < 60 and not any(t >= 2400 for t in bare + own):
         return []
-    return spells(gone, goals, bare, own, side)
+    return spells(gone, goals, bare, own, side, end=end)
 
 
-def ah(g, raw):
-    """Like DEL2: how long each goalie played, and which goals went into an empty net (EN); the times are worked out."""
-    page = raw[0]
+def ah_report(page):
+    """Goals, goals into each side's empty net, goals with six skaters, penalties, and how long each side had a goalie on."""
     rows = [[text(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)] for r in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S)]
     period = lambda p: {"1st": 0, "2nd": 1200, "3rd": 2400, "OT": 3600}.get(p, 3600 + 1200 * (int(p[0]) - 1) if re.fullmatch(r"\dOT", p) else None)
     goals, own, bare, pens, was = [], {"h": [], "a": []}, {"h": [], "a": []}, [], (0, 0)
@@ -985,13 +984,18 @@ def ah(g, raw):
                 own[s].append(t)
         elif len(c) >= 6 and c[1] in ("V", "H") and period(c[0]) is not None and re.fullmatch(r"\d+:\d\d", c[5]):
             pens.append(("h" if c[1] == "H" else "a", period(c[0]) + sec(c[5]), int(float(c[3] or 0)), c[2]))
-    over = [t for t, _ in goals if t > 3600]
     played = [sec(x) for x in re.findall(r"Totals: (\d+:\d\d) \d+ \d+ \d+", text(page))]  # visitors, home
     if len(played) != 2:
         raise ValueError("no goalie minutes")
+    return goals, bare, own, pens, {"a": played[0], "h": played[1]}
+
+
+def ah(g, raw):
+    """Like DEL2: how long each goalie played, and which goals went into an empty net (EN); the times are worked out."""
+    goals, bare, own, pens, played = ah_report(raw[0])
+    over = [t for t, _ in goals if t > 3600]
     end = 3600 if not g["ot"] else over[-1] if over and not g["so"] else 3900
-    gone = {"a": end - played[0], "h": end - played[1]}
-    empty = {s: ah_spells(gone[s], goals, bare[s], own[s], s) for s in "ha"}
+    empty = {s: ah_spells(end - played[s], goals, bare[s], own[s], s) for s in "ha"}
     return game(g, goals, empty, penalties(pens, goals), end=end, approx=True)
 
 

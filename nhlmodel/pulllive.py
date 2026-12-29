@@ -12,7 +12,8 @@ Liiga and the DEL need no coach here; the chances are added by the site from hoc
 Where the clock comes from: Liiga, Mestis, DEL2, Ligue Magnus, ICE, Metal Ligaen and Sweden show it. The National League gives whole minutes, the
 Extraliga the minute of the last comment (its pulls too: 86 of 133 found this season, 5 false), the DEL and the Elite League only the time of the last event.
 DEL2 says nothing of goalies leaving, but the box score counts their minutes along: when the clock runs and the
-goalie's time does not, the net is empty (d2_parsed).
+goalie's time does not, the net is empty (d2_parsed). So does the AHL's report (ah_parsed), which
+moves only with an event, about every two minutes: the minute between two is estimated.
 """
 import json
 import re
@@ -22,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import config, pullgames
 from .api import WEB, WEEK
-from .pullfeeds import (LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, d2_gone, d2_report, d2_rows, fetch, fr_data, fr_rows,
+from .pullfeeds import (AH_NAME, LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, ah_report, ah_spells, ah_url, d2_gone, d2_report, d2_rows, fetch, fr_data, fr_rows,
                         fr_team, fr_url, me_events, me_rows, me_url, nh_codes, nh_events, penalties, sec, spells, text, uk_rows)
 from .pulls import MAX_EMPTY, _delayed, _margin, _strength
 
@@ -139,8 +140,34 @@ def _nh(season, day):
                        pullgames.NHL_NAME[g["awayTeam"]["abbrev"]], {}, [f"{WEB}/gamecenter/{g['id']}/play-by-play"])
 
 
+_ah_seen = {}  # number of a report -> (home, away, day), once it has appeared
+
+
+def _ah(season, day):
+    """A report appears just before its game and the numbers do not follow the starting times, so they are tried upwards
+    from the last finished game known until every game that should be on has its own."""
+    now = datetime.now(PRAGUE)
+    want = {}
+    for start, home, away in pullgames.READ["ah"](season, [day]):
+        if start - timedelta(minutes=5) <= now <= start + LONGEST:
+            want[home, away, start.astimezone(timezone(timedelta(hours=-6))).date()] = start
+    i = max(int(g["id"]) for g in json.loads((ROOT / f"ah_{season}_list.json").read_text(encoding="utf-8")))
+    missing = 0
+    while want and missing < 15:
+        i += 1
+        if i not in _ah_seen:
+            m = re.search(r"Gamesheet: (.+?) at (.+?) - (\w{3} \d{1,2}, \d{4})", text(fetch(ah_url(i)) or ""))
+            if not m:
+                missing += 1
+                continue
+            _ah_seen[i] = (AH_NAME.get(m[2], m[2]), AH_NAME.get(m[1], m[1]), datetime.strptime(m[3], "%b %d, %Y").date())
+        missing = 0
+        if (start := want.pop(_ah_seen[i], None)):
+            yield i, start, *_ah_seen[i][:2], {}, [ah_url(i)]
+
+
 NIGHT = {"nh", "ah"}  # played across midnight in Prague
-GAMES = {"nh": _nh, "fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
+GAMES = {"nh": _nh, "ah": _ah, "fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
          "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "fr": _fr, "sp": _sp}
 
 
@@ -405,7 +432,76 @@ def nh_parsed(raw, g):
     return {"goals": goals, "pens": penalties(pens, goals), "empty": {s: nh_codes(marks[s], 10 ** 6) for s in "ha"}, "end": 10 ** 6}
 
 
-NOW = {"nh": nh_now, "fi": fi_now, "me": me_now, "de": de_now, "d2": d2_now, "ch": ch_now, "at": hz_now, "dk": hz_now, "se": se_now, "sa": se_now, "cz": cz_now,
+def _ah_read(page):
+    """The report during play: None before the start, else {phase, h, a, best, n}. "Game Status: 16:58 1st" counts down, but
+    moves only with an event, and the goalies' minutes are often newer: best is the newest second of play in it."""
+    t = text(page)
+    m = re.search(r"Gamesheet: (.+?) at (.+?) - \w{3} \d{1,2}, \d{4}", t)
+    score = m and re.search(rf"{re.escape(m[1])} (\d+) at {re.escape(m[2])} (\d+)", t)
+    if not score:
+        return None
+    s = {"h": int(score[2]), "a": int(score[1])}
+    what = (re.search(r"Game Status: (.*?) ?Game Length", t) or [None, ""])[1]
+    if re.search(r"Game End: \d", t) or re.search("final", what, re.I):
+        return {**s, "phase": "end"}
+    if re.search(r"\bSO\b|shoot", what, re.I):
+        return {**s, "phase": "so"}
+    at = re.search(r"(\d+:\d\d) (?:(\d)(?:st|nd|rd|th)\b(?! OT)|.*OT)", what)
+    if not at:  # "Intermission", or a word not met yet: the goalies' minutes tell where it stands
+        best = max(ah_report(page)[4].values())
+        if not best:
+            return None
+        if re.search("intermission", what, re.I):
+            best = 1200 * max(1, round(best / 1200))
+            return {**s, "phase": "break", "best": best, "n": best // 1200}
+        n = min(4, (best - 1) // 1200 + 1)
+        return {**s, "phase": "ot" if n > 3 else "play", "best": best, "n": n}
+    left, n = sec(at[1]), int(at[2] or 4)
+    best = max([1200 * n - left if n < 4 else max(3600, 3900 - left), *(ah_report(page)[4].values())])
+    if not best:
+        return None
+    n = max(n, min(4, (best - 1) // 1200 + 1))
+    return {**s, "phase": "ot" if n > 3 else "break" if best == 1200 * n and not left else "play", "best": best, "n": n}
+
+
+def ah_now(raw, g):
+    """The server now and then hands out an older copy: the newest page stays, unless the older one comes four times."""
+    s, was = _ah_read(raw[0]), g.get("page")
+    if s and was and "best" in s and "best" in was[0] and (s["best"], s["h"] + s["a"]) < (was[0]["best"], was[0]["h"] + was[0]["a"]):
+        g["older"] = g.get("older", 0) + 1
+        if g["older"] < 4:
+            s, raw[0] = was
+    else:
+        g["older"] = 0
+    if not s:
+        return None
+    g["page"] = s, raw[0]
+    out = {"phase": s["phase"], "h": s["h"], "a": s["a"], "clock": {"so": 3900}.get(s["phase"])}
+    if "best" in s:
+        out.update(last=s["best"], period=s["n"], clock=s["best"] if s["phase"] == "break" else None)
+    return out
+
+
+def ah_parsed(raw, g):
+    """While one goalie's minutes grow slower than the clock, his net is empty."""
+    goals, bare, own, pens, played = ah_report(raw[0])
+    s = g["page"][0]
+    mem = g.setdefault("nets", {"h": {}, "a": {}})
+    if s["phase"] in ("play", "break") and s["best"] >= 2400 and all(played.values()):
+        gone = {x: s["best"] - played[x] for x in "ha"}
+        if all("clock" in mem[x] for x in "ha"):
+            both = min(gone[x] - mem[x]["gone"] for x in "ha")
+            if both > 0:  # both goalies at once: their minutes are late, nobody has left
+                gone = {x: gone[x] - both for x in "ha"}
+        for x in "ha":
+            if gone[x] < 1200:
+                d2_follow(mem[x], s["best"], gone[x], [] if "clock" in mem[x] else
+                          ah_spells(gone[x], goals, bare[x], own[x], x, s["best"]))
+    return {"goals": goals, "pens": penalties(pens, goals), "empty": {x: [list(y) for y in mem[x].get("nets", [])] for x in "ha"},
+            "end": 10 ** 6}
+
+
+NOW = {"nh": nh_now, "ah": ah_now, "fi": fi_now, "me": me_now, "de": de_now, "d2": d2_now, "ch": ch_now, "at": hz_now, "dk": hz_now, "se": se_now, "sa": se_now, "cz": cz_now,
        "uk": uk_now, "fr": fr_now, "sp": sp_now}
 
 
@@ -429,7 +525,7 @@ def state(lg, g, raw, mem, now=None):
             "score": [0, 0], **g["extra"]}
     if lg in ("se", "sa") and (m := re.search(r"<title>\s*(\S+?)\s+-\s+(\S+)", raw[0])):
         stub["codes"] = [m[1], m[2]]
-    own = {"nh": nh_parsed, "cz": cz_parsed, "sp": sp_parsed, "d2": d2_parsed}.get(lg)
+    own = {"nh": nh_parsed, "ah": ah_parsed, "cz": cz_parsed, "sp": sp_parsed, "d2": d2_parsed}.get(lg)
     p = own(raw, g) if own else LEAGUES[lg][3](stub, raw)
     goals = [x for x in p["goals"]]
     h, a = s.get("h"), s.get("a")
@@ -459,7 +555,7 @@ def state(lg, g, raw, mem, now=None):
             if on:
                 net, net_at = side, x
                 # so may a trailing one: nobody can tell until the whistle
-                maybe = y - x <= 40 and x < 3420 and _strength(p["pens"], side, x) != "pp"
+                maybe = (s["last"] if lg == "ah" else y) - x <= 40 and x < 3420 and _strength(p["pens"], side, x) != "pp"
             elif _delayed(p, side, x, y):
                 continue
             pulls[side].append([x, max(x, y)])

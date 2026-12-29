@@ -158,7 +158,7 @@ the figures of their own league.
 Separate from the points model. Leagues: Liiga, Mestis, DEL, DEL2, National League, ICE Hockey League (Austria), SHL,
 HockeyAllsvenskan (Sweden's second league, no play-offs), Metal Ligaen, Extraliga, UK Elite League (no Challenge
 Cup, no two-game quarter-finals), Ligue Magnus (France), NHL (from the files in `data/raw`, no
-download of its own), AHL (official game reports, times worked out as for DEL2). NHL and AHL: regular season, no live box. Only this season counts, until the end of October last season as well. The Alps
+download of its own), AHL (official game reports, times worked out as for DEL2). NHL and AHL: regular season only. Only this season counts, until the end of October last season as well. The Alps
 Hockey League is not covered: its data service only accepts the league's own site.
 
 ```powershell
@@ -179,6 +179,7 @@ situation and how the chance for the next game is worked out is described at the
   the time is worked out from them, the goals, the penalties and the commentary; `approx` marks an estimate.
   DEL2 gives the same minutes plus the empty-net goals (`spells`, tested on eight leagues with known times: 96 % of the
   pulls found, 4 % false); live its goalie minutes stop when he leaves, so pulls are seen to the second.
+  The AHL works the same way, but its report moves only with an event, so live a pull shows about two minutes late.
   The Danish report leaves out roughly one pull in six.
 - **Each autumn** add the new SHL and HockeyAllsvenskan schedule ids to `SWE` in `pullfeeds.py` (the number in the
   stats.swehockey.se schedule address, SHL play-offs in spring too), else those leagues get no new games.
