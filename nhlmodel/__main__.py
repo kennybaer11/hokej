@@ -164,6 +164,11 @@ def cmd_teamgoals(a):
     teamgoals.report()
 
 
+def cmd_pulls_server(a):
+    from . import pullserver
+    pullserver.main()
+
+
 def cmd_pulls(a):
     if a.live:
         from . import pulllive
@@ -212,6 +217,8 @@ def main(argv=None):
     p = sub.add_parser("live-server", help="on the server (cron): read the games being played now for betken.cz")
     p.add_argument("--check", action="store_true", help="only try every source once and print the outcome")
     p.set_defaults(f=cmd_live_server)
+    p = sub.add_parser("pulls-server", help="on the server (cron): the daily update of the goalie-pull statistics")
+    p.set_defaults(f=cmd_pulls_server)
     p = sub.add_parser("share-base", help="send the processed games to the server's backup (first set-up)")
     p.set_defaults(f=cmd_share_base)
     p = sub.add_parser("edges", help="price-check today's games: model vs bookmaker player-points prices")

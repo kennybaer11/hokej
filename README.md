@@ -173,8 +173,11 @@ py -m nhlmodel pulls --no-fetch --reparse    # work everything out again from th
 py -m nhlmodel pulls --live --publish        # keep reading the games being played now (the watcher does this itself)
 ```
 
-The watcher on the laptop does the `--publish` run once a day (the server backup does not). What counts as a
-situation and how the chance for the next game is worked out is described at the top of `nhlmodel/pulls.py`.
+The server does the `--publish` run every morning at 7:45 (`nhlmodel/pullserver.py`, `pulls-server`, cron through
+`posession/deploy/run_hokej_pulls.sh`), again at 8:45 and 9:45 for leagues that failed. When something is still missing at
+10:00 the watcher on the laptop does it. Both share the parsed games through `hockey.pull_share`, so after a change of the
+readers run `pulls --reparse --publish` on the laptop once. The server's last output: `hockey.sync`, path `log/pulls`. What
+counts as a situation and how the chance for the next game is worked out is described at the top of `nhlmodel/pulls.py`.
 
 - `pulllive.py` reads the same sources while a game is on, for the "playing now" box (`hockey.pull_live`, one row).
 - `pullsk.py`: Slovakia, proven pulls only (`pulls --league sk`; also part of the full run). Its source has no goalie

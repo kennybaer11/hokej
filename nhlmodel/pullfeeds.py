@@ -34,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from . import api
 from .api import DATA
 
 ROOT = DATA / "pulls"
@@ -816,7 +817,7 @@ def fr(g, raw):
 
 
 # ---- NHL -----------------------------------------------------------------------------------------
-NHL_RAW = DATA / "raw"  # play-by-play and shifts the watcher keeps anyway (ingest.py); nothing is downloaded here
+NHL_RAW = DATA / "raw"  # play-by-play and shifts, the watcher's own files (ingest.py)
 
 
 def nh_raw(kind, i):
@@ -828,10 +829,42 @@ def nh_team(t):
     return f"{t['placeName']['default']} {t['commonName']['default']}"
 
 
+def nh_shifts_again(i, settled):
+    """Right after a game the shifts are often missing or incomplete: once more some hours later, kept when there are more."""
+    p = NHL_RAW / "shifts" / f"{i}.json"
+    if time.time() < settled or p.exists() and p.stat().st_mtime > settled:
+        return
+    new = api.get_json(f"{api.STATS}/shiftcharts?cayenneExp=gameId={i}")
+    old = nh_raw("shifts", i) or {"data": []}
+    if len(new.get("data") or []) >= max(1, len(old["data"])):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(new), encoding="utf-8")
+    time.sleep(PAUSE)
+
+
+def nh_new(season, known):
+    """Download the finished games of the last days that the watcher has not; on the laptop it usually has them all."""
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    last = max((g["date"] for g in known.values()), default=f"{season}-10-01")
+    day, end = f"{date.fromisoformat(last) - timedelta(2)}", min(f"{today}", f"{season + 1}-06-30")
+    while day and day <= end:
+        week = api.schedule(day)
+        for g in (g for d in week.get("gameWeek", []) for g in d["games"]):
+            if g["gameType"] in (2, 3) and g["gameState"] in ("OFF", "FINAL") and str(g["id"]).startswith(str(season)):
+                if not (NHL_RAW / "pbp" / f"{g['id']}.json").exists():
+                    api.shifts(g["id"], api.play_by_play(g["id"]))
+                    time.sleep(PAUSE)
+                nh_shifts_again(g["id"], datetime.fromisoformat(g["startTimeUTC"].replace("Z", "+00:00")).timestamp() + 6 * 3600)
+        day = week.get("nextStartDate")
+    if not api.WEEK.exists() or time.time() - api.WEEK.stat().st_mtime > 12 * 3600:
+        api.schedule(today)  # leaves the coming week for pullgames.py
+
+
 def nh_list(season):
     """Every finished game on the disk; those listed before are not opened again."""
     f = ROOT / f"nh_{season}_list.json"
     known = {g["id"]: g for g in json.loads(f.read_text(encoding="utf-8"))} if f.exists() else {}
+    nh_new(season, known)
     for p in sorted((NHL_RAW / "pbp").glob(f"{season}*.json")):
         if p.stem not in known:
             d = nh_raw("pbp", p.stem)

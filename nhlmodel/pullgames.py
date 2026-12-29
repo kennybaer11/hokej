@@ -184,13 +184,15 @@ def fixtures(league):
     return sorted({g for g in READ[league](_season(today), days) if today <= g[0].date() <= days[-1]})
 
 
-def read_all(log=print):
+def read_all(log=print, leagues=None, failed=None):
     """league -> fixtures; a league whose site fails is left out, so its saved fixtures stay."""
     def one(lg):
         try:
             return lg, fixtures(lg)
         except Exception as e:
             log(f"fixtures {lg}: {e.__class__.__name__}: {str(e)[:120]}")
+            if failed is not None:
+                failed.setdefault(lg, e)
             return lg, None
     with ThreadPoolExecutor(len(READ)) as ex:
-        return {lg: g for lg, g in ex.map(one, READ) if g is not None}
+        return {lg: g for lg, g in ex.map(one, [lg for lg in READ if not leagues or lg in leagues]) if g is not None}

@@ -165,17 +165,20 @@ def clocks(games):
     return dict(table), chance
 
 
-def load(leagues, fetch=True, log=print, reparse=False):
+def load(leagues, fetch=True, log=print, reparse=False, failed=None):
+    """`fetch` may name the leagues to read; `failed` (a dict) gets the errors."""
     games = []
     for lg in leagues:
         for season in seasons():
             f = pullfeeds.ROOT / f"{lg}_{season}.json"
             try:
                 # a finished season is read once
-                if fetch and (season == seasons()[-1] or not f.exists()) or reparse:
+                if (fetch is True or fetch and lg in fetch) and (season == seasons()[-1] or not f.exists()) or reparse:
                     pullfeeds.collect(lg, season, log, reparse and not fetch)
             except Exception as e:  # one league's site being down must not stop the others
                 log(f"{lg} {season}: {e.__class__.__name__}: {str(e)[:150]}")
+                if failed is not None:
+                    failed[lg] = e
             if f.exists():
                 games += json.loads(f.read_text(encoding="utf-8")).values()
     return games
@@ -375,8 +378,9 @@ def push(games, rows, log=print, fixtures=None):
         + (f", {sum(map(len, fixtures.values()))} coming games" if fixtures else ""))
 
 
-def start_daily(log=print, every_h=20):
-    """In the watcher: read the new games once a day in a thread of its own, never disturbing the watch."""
+def start_daily(log=print, every_h=20, again_h=6):
+    """In the watcher: the stand-in for the server's daily update (pullserver.py), in a thread of its own, never disturbing
+    the watch. When the database can't say who read what, once every `every_h` hours."""
     import threading
     import time
 
@@ -384,7 +388,13 @@ def start_daily(log=print, every_h=20):
         time.sleep(300)  # the watch gets going first
         while True:
             try:
-                if not OUT.exists() or time.time() - OUT.stat().st_mtime > every_h * 3600:
+                from . import pullserver
+                age = (time.time() - OUT.stat().st_mtime) / 3600 if OUT.exists() else 1e9
+                try:
+                    turn = age > again_h and pullserver.laptop_due()  # a league that fails here too: again in some hours
+                except Exception:
+                    turn = age > every_h
+                if turn:
                     lines = []
                     run(publish=True, log=lines.append)
                     log(f"[{datetime.now():%H:%M}] goalie pulls: " + "; ".join(x for x in lines if x.startswith(("coach", "pulls:")))
@@ -396,15 +406,23 @@ def start_daily(log=print, every_h=20):
     threading.Thread(target=loop, daemon=True, name="pulls").start()
 
 
-def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
+def run(leagues=None, fetch=True, publish=False, log=print, reparse=False, failed=None):
     from . import pullsk  # Slovakia: proven pulls only, kept apart from everything below
     if leagues == ["sk"]:
         return pullsk.run([g for g in load(pullfeeds.LEAGUES, False, log) if g["ok"]], fetch, publish, log)
+    from . import pullserver
+    failed = {} if failed is None else failed
     whole, leagues = not leagues, leagues or list(pullfeeds.LEAGUES)
     pullfeeds.ROOT.mkdir(parents=True, exist_ok=True)
+    share = whole and publish and bool(config.get("DATABASE_URL"))
+    if share and pullserver.HOST == "laptop":  # the server has done this already
+        try:
+            pullserver.adopt(log)
+        except Exception as e:
+            log(f"share: {e.__class__.__name__}: {str(e)[:150]}")
     if fetch:
         pullcoach.refresh(seasons()[-1], log)
-    games = [g for g in load(leagues, fetch, log, reparse) if g["ok"]]
+    games = [g for g in load(leagues, fetch, log, reparse, failed) if g["ok"]]
     pullcoach.assign(games)
     rows = sorted((r for g in games if g["season"] in in_use() for r in situations(g)), key=lambda r: (r["date"], r["league"], r["team"]))
     OUT.write_text(json.dumps({"updated": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%MZ}", "rows": rows,
@@ -416,10 +434,16 @@ def run(leagues=None, fetch=True, publish=False, log=print, reparse=False):
         if gone:  # both tables are replaced whole
             log(f"pulls: not published, no games of {', '.join(gone)}")
         else:
-            push(games, rows, log, pullgames.read_all(log) if fetch else None)
+            push(games, rows, log, pullgames.read_all(log, None if fetch is True else [*fetch, "sp"], failed) if fetch else None)
     if whole:
         try:
-            pullsk.run(games, fetch, publish, log)
+            pullsk.run(games, fetch is True or bool(fetch) and "sk" in fetch, publish, log)
         except Exception as e:  # must not stop the others
             log(f"sk: {e.__class__.__name__}: {str(e)[:150]}")
+            failed["sk"] = e
+    if share:
+        try:
+            pullserver.store([lg for lg in pullserver.KEYS if lg not in failed and (fetch is True or fetch and lg in fetch)], log)
+        except Exception as e:
+            log(f"share: {e.__class__.__name__}: {str(e)[:150]}")
     return games, rows
