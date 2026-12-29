@@ -447,8 +447,10 @@ def _ah_read(page):
     if re.search(r"\bSO\b|shoot", what, re.I):
         return {**s, "phase": "so"}
     at = re.search(r"(\d+:\d\d) (?:(\d)(?:st|nd|rd|th)\b(?! OT)|.*OT)", what)
-    if not at:  # "Intermission", or a word not met yet: the goalies' minutes tell where it stands
-        best = max(ah_report(page)[4].values())
+    best = max(ah_report(page)[4].values())
+    # "Intermission", a word not met yet, or a clock far ahead of both goalies (a new period starts as "0:00 2nd" for a
+    # few minutes): the goalies' minutes tell where it stands
+    if not at or 1200 * int(at[2] or 0) - sec(at[1]) > best + 600:
         if not best:
             return None
         if re.search("intermission", what, re.I):
