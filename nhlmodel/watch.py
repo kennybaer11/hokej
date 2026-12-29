@@ -871,7 +871,7 @@ def settle_due(settled, log=print):
                and datetime.fromisoformat(r["commence"].replace("Z", "+00:00")) < cut]
         if not due:
             return
-        ingest.update([ingest.current_season()], log=lambda *a: None)
+        ingest.update([ingest.current_season()], log=lambda *a: None, again=False)
         out = settle.settle()
         new = [r for r in out if r["status"] in ("win", "loss", "void") and _pick_key(r) not in settled]
         settled.update(_pick_key(r) for r in out if r["status"] in ("win", "loss", "void"))

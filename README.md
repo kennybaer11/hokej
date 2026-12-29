@@ -287,7 +287,9 @@ from the data. Shrinkage constants are at the top of `nhlmodel/model.py`.
 ## Data
 
 - Play-by-play: `api-web.nhle.com/v1/gamecenter/{id}/play-by-play`
-- Shifts: `api.nhle.com/stats/rest/en/shiftcharts`; when that is empty, the HTML TOI reports on nhl.com
+- Shifts: `api.nhle.com/stats/rest/en/shiftcharts`; when that is empty, the HTML TOI reports on nhl.com.
+  Right after a game the list is often cut short, so before each new day (and on `update`) the shifts of the last
+  games are read again 6+ hours after their start and the games processed anew; the fullest list is kept
 - Raw responses are cached in `data/raw/`, and processed games are stored in `data/processed/{game_id}.json`
 
 Processing has been checked against the official boxscore: points and TOI match exactly.

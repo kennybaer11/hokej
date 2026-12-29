@@ -74,6 +74,41 @@ def shifts(game_id, pbp=None):
     return data
 
 
+FULL = 11.4  # players on the ice on average in regulation, goalies included; whole lists are at 11.4-12
+
+
+def on_ice(data):
+    """Average number of players on the ice in periods 1-3 by this shift list; a doubled shift counts once."""
+    sec = lambda s: int(s.split(":")[0]) * 60 + int(s.split(":")[1])
+    seen = {}
+    for x in data.get("data") or []:
+        if x.get("typeCode") == 517 and x["period"] <= 3 and x.get("startTime") and x.get("endTime"):
+            seen.setdefault((x["playerId"], x["period"]), set()).update(range(sec(x["startTime"]), sec(x["endTime"])))
+    return sum(map(len, seen.values())) / 3600
+
+
+def shifts_again(game_id, pbp):
+    """The shifts once more, some hours after the game: right after it the NHL's list is often cut short. Later the
+    same address can also turn empty, so the fullest of the old list, the new one and the HTML reports is kept."""
+    cache = RAW / "shifts" / f"{game_id}.json"
+    hcache = RAW / "shifts_html" / f"{game_id}.json"
+    old = next((json.loads(p.read_text(encoding="utf-8")) for p in (cache, hcache) if p.exists()), {"data": []})
+    best = max(old, get_json(f"{STATS}/shiftcharts?cayenneExp=gameId={game_id}"), key=on_ice)
+    if on_ice(best) < FULL:
+        best = max(best, {"data": _html_shifts(game_id, pbp)}, key=on_ice)
+    if best is not old:
+        write_json(cache, best)
+    return best
+
+
+def write_json(path, data):
+    """Write in one step, so that another program never reads half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(path)
+
+
 _PLAYER_RE = re.compile(r'class="playerHeading[^"]*"[^>]*>\s*(\d+)\s+([^<]*)</td>(.*?)(?=class="playerHeading|$)', re.S)
 _ROW_RE = re.compile(r'<tr class="\s*(?:odd|even)Color">(.*?)</tr>', re.S)
 _TD_RE = re.compile(r"<td[^>]*>(.*?)</td>", re.S)
