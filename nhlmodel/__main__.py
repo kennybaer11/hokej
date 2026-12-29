@@ -125,6 +125,12 @@ def cmd_backup(a):
     backup.main(log=lambda m="": print(m, flush=True))
 
 
+def cmd_live_server(a):
+    from . import liveserver
+    say = lambda m="": print(m, flush=True)
+    liveserver.check(say) if a.check else liveserver.main(say)
+
+
 def cmd_share_base(a):
     from . import sync
     sync.send_base()
@@ -203,6 +209,9 @@ def main(argv=None):
     p.set_defaults(f=cmd_watch)
     p = sub.add_parser("backup", help="on the server (cron): watch while the laptop is silent")
     p.set_defaults(f=cmd_backup)
+    p = sub.add_parser("live-server", help="on the server (cron): read the games being played now for betken.cz")
+    p.add_argument("--check", action="store_true", help="only try every source once and print the outcome")
+    p.set_defaults(f=cmd_live_server)
     p = sub.add_parser("share-base", help="send the processed games to the server's backup (first set-up)")
     p.set_defaults(f=cmd_share_base)
     p = sub.add_parser("edges", help="price-check today's games: model vs bookmaker player-points prices")

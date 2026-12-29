@@ -18,12 +18,13 @@ moves only with an event, about every two minutes: the minute between two is est
 import json
 import re
 import time
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from . import config, pullgames
 from .api import WEB, WEEK
-from .pullfeeds import (AH_NAME, LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, ah_report, ah_spells, ah_url, d2_gone, d2_report, d2_rows, fetch, fr_data, fr_rows,
+from .pullfeeds import (AH_IDS, AH_NAME, LEAGUES, NOT_YET, PULL_TXT, ROOT, S3, SWE, UK, ah_report, ah_spells, ah_url, d2_gone, d2_report, d2_rows, fetch, fr_data, fr_rows,
                         fr_team, fr_url, me_events, me_rows, me_url, nh_codes, nh_events, penalties, sec, spells, text, uk_rows)
 from .pulls import MAX_EMPTY, _delayed, _margin, _strength
 
@@ -141,6 +142,26 @@ def _nh(season, day):
 
 
 _ah_seen = {}  # number of a report -> (home, away, day), once it has appeared
+_ah_from = {}
+
+
+def ah_first(season):
+    """A number a little below tonight's reports: the last finished game on file, or, where the statistics are not kept
+    (the server), found by halving: reports exist up to about today's games."""
+    f = ROOT / f"ah_{season}_list.json"
+    if f.exists():
+        return max(int(g["id"]) for g in json.loads(f.read_text(encoding="utf-8")))
+    if season not in _ah_from:
+        lo, hi = AH_IDS[season]
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            # one number may be missing: a game that was put off
+            if any("Gamesheet:" in text(fetch(ah_url(i)) or "") for i in range(mid, mid + 3)):
+                lo = mid
+            else:
+                hi = mid
+        _ah_from[season] = max(AH_IDS[season][0], lo - 25) - 1
+    return _ah_from[season]
 
 
 def _ah(season, day):
@@ -151,8 +172,9 @@ def _ah(season, day):
     for start, home, away in pullgames.READ["ah"](season, [day]):
         if start - timedelta(minutes=5) <= now <= start + LONGEST:
             want[home, away, start.astimezone(timezone(timedelta(hours=-6))).date()] = start
-    i = max(int(g["id"]) for g in json.loads((ROOT / f"ah_{season}_list.json").read_text(encoding="utf-8")))
-    missing = 0
+    if not want:
+        return
+    i, missing = ah_first(season), 0
     while want and missing < 15:
         i += 1
         if i not in _ah_seen:
@@ -588,6 +610,16 @@ class Live:
         self.games, self.next, self.mem, self.ended, self.now, self.failed = {}, {}, {}, {}, {}, {}
         self.index_at = {}
         self.starts = {}
+        self.refused = {}  # league -> the day its site refused this machine
+
+    def _refusal(self, lg, e):
+        if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 429):
+            self.refused[lg] = datetime.now(PRAGUE).date()
+
+    def covered(self):
+        """The leagues this machine can read today."""
+        today = datetime.now(PRAGUE).date()
+        return [lg for lg in self.leagues if self.refused.get(lg) != today and not self.failed.get(lg)]
 
     def _say(self, key, e):
         """One line per problem, again only when it changes."""
@@ -620,6 +652,7 @@ class Live:
             self._say(lg, None) if self.failed.get(lg) else None
         except Exception as e:
             self.index_at[lg] = now - 3600 + INDEX  # not only in an hour
+            self._refusal(lg, e)
             self._say(lg, e)
 
     def due(self, now):
@@ -637,6 +670,7 @@ class Live:
             self._say("%s %s" % k, None) if self.failed.get("%s %s" % k) else None
         except Exception as e:
             self._say("%s %s" % k, e)
+            self._refusal(k[0], e)
             s = self.now.get(k)
             self.next[k] = now + SLOW
             return
@@ -659,15 +693,18 @@ class Live:
             for k, g in list(self.due(now)):
                 if g["league"] == lg:
                     self.read(k, g)
-        with ThreadPoolExecutor(len(self.leagues)) as ex:
-            list(ex.map(one, self.leagues))
+        today = datetime.now(PRAGUE).date()
+        mine = [lg for lg in self.leagues if self.refused.get(lg) != today]
+        if mine:
+            with ThreadPoolExecutor(len(mine)) as ex:
+                list(ex.map(one, mine))
         t = time.time()
         for k in [k for k, g in self.games.items() if datetime.fromisoformat(g["start"]).timestamp() < t - 86400]:
             for d in (self.games, self.next, self.mem, self.ended, self.now):
                 d.pop(k, None)
         # a game whose source stopped answering disappears rather than showing an old score
         return [s for k, s in sorted(self.now.items(), key=lambda x: (x[1]["start"], x[0]))
-                if (t - self.ended[k] < KEEP if k in self.ended else t - s["seen"] < 300)]
+                if k[0] in mine and (t - self.ended[k] < KEEP if k in self.ended else t - s["seen"] < 300)]
 
 
 SCHEMA = """
@@ -675,7 +712,11 @@ CREATE SCHEMA IF NOT EXISTS hockey;
 CREATE TABLE IF NOT EXISTS hockey.pull_live ( -- one row: the games on now, see nhlmodel/pulllive.py
     id int PRIMARY KEY CHECK (id = 1), at timestamptz NOT NULL, games jsonb NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hockey.pull_live_host ( -- what each machine reads itself: 'server' and 'laptop', see Share
+    host text PRIMARY KEY, at timestamptz NOT NULL, leagues jsonb NOT NULL, games jsonb NOT NULL
+);
 """
+SILENT = 180  # seconds without a word from the server before the laptop reads everything again
 
 
 class Table:
@@ -683,32 +724,90 @@ class Table:
     def __init__(self):
         self.conn = None
 
-    def put(self, games):
+    def ask(self, sql, args=()):
         import psycopg
         try:
             if self.conn is None or self.conn.closed:
                 self.conn = psycopg.connect(config.get("DATABASE_URL"), connect_timeout=20, autocommit=True)
                 self.conn.execute(SCHEMA)
-            self.conn.execute("INSERT INTO hockey.pull_live VALUES (1, now(), %s::jsonb) ON CONFLICT (id) "
-                              "DO UPDATE SET at = now(), games = EXCLUDED.games", [json.dumps(games)])
+            c = self.conn.execute(sql, args)
+            return c.fetchall() if c.description else None
         except Exception:
             conn, self.conn = self.conn, None
             if conn:
                 conn.close()
             raise
 
+    def put(self, games):
+        self.ask("INSERT INTO hockey.pull_live VALUES (1, now(), %s::jsonb) ON CONFLICT (id) "
+                              "DO UPDATE SET at = now(), games = EXCLUDED.games", [json.dumps(games)])
 
-def run(publish=False, log=print, leagues=None, minutes=None, stop=None):
-    """Round after round; writes live.json and, with publish, the site's table. Quiet while nobody plays."""
+    def other(self, host):
+        """(leagues, games) of the other machine while it is at work, else None."""
+        r = self.ask("SELECT leagues, games FROM hockey.pull_live_host WHERE host = %s AND at > now() - %s * interval '1 second'",
+                     [host, SILENT])
+        return r[0] if r else None
+
+    def tell(self, host, leagues, games):
+        self.ask("INSERT INTO hockey.pull_live_host VALUES (%s, now(), %s::jsonb, %s::jsonb) ON CONFLICT (host) DO UPDATE SET "
+                 "at = now(), leagues = EXCLUDED.leagues, games = EXCLUDED.games", [host, json.dumps(leagues), json.dumps(games)])
+
+
+class Share:
+    """Two machines, one box. The server reads what it can and writes the row the site shows. While it does, the laptop
+    reads only the other leagues and hands them over; when the server is silent the laptop does it all, as before."""
+    def __init__(self, table, host, live):
+        self.table, self.host, self.live, self.all, self.server = table, host, live, list(live.leagues), None
+
+    def before(self):
+        if self.host == "laptop":
+            try:
+                self.server = self.table.other("server")
+            except Exception:
+                self.server = None  # no database: carry on alone
+            self.live.leagues = [lg for lg in self.all if not self.server or lg not in self.server[0]]
+
+    def put(self, games, quiet):
+        """quiet: nothing on and nothing to take down; then only the server speaks up, to show it is alive."""
+        if self.host == "server":
+            mine = self.live.covered()
+            games = [g for g in games if g["league"] in mine]
+            self.table.tell("server", mine, games)
+            rest = self.table.other("laptop") if len(mine) < len(self.all) else None
+            games = sorted(games + [g for g in (rest[1] if rest else []) if g["league"] not in mine], key=lambda g: g["start"])
+            quiet = quiet and not games
+        elif self.server:
+            return self.table.tell("laptop", self.live.leagues, games) if self.live.leagues else None
+        if not quiet:
+            self.table.put(games)
+        return games
+
+
+def run(publish=False, log=print, leagues=None, minutes=None, stop=None, host=None):
+    """Round after round; writes live.json and, with publish, the site's table. Quiet while nobody plays.
+    host: 'laptop' or 'server' when two machines share the box."""
     ROOT.mkdir(parents=True, exist_ok=True)
     live, table, until, shown = Live(log, leagues), Table(), time.time() + 60 * minutes if minutes else None, None
+    share, was = Share(table, host, live) if publish and host else None, None
     while not (stop and stop.is_set()) and not (until and time.time() > until):
         t = time.time()
+        if share:
+            share.before()
+            if host == "laptop" and bool(share.server) != was:
+                was = bool(share.server)
+                log("live: " + (f"the server reads the games, left for this PC: {' '.join(live.leagues) or 'none'}" if was else "read by this PC"))
         games = live.round()
+        if share:
+            try:
+                merged = share.put(games, not (games or shown is None or shown))
+                games = merged if host == "server" else games
+                live._say("betken", None) if live.failed.get("betken") else None
+            except Exception as e:
+                live._say("betken", e)
         if games or shown is None or shown:
             OUT.write_text(json.dumps({"at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "games": games},
                                       ensure_ascii=False, indent=0), encoding="utf-8")
-            if publish:
+            if publish and not share:
                 try:
                     table.put(games)
                     live._say("betken", None) if live.failed.get("betken") else None
@@ -726,7 +825,7 @@ def start(log=print):
         time.sleep(60)
         while True:
             try:
-                run(publish=bool(config.get("DATABASE_URL")), log=lambda m: log(f"[{datetime.now():%H:%M}] {m}"))
+                run(publish=bool(config.get("DATABASE_URL")), host="laptop", log=lambda m: log(f"[{datetime.now():%H:%M}] {m}"))
             except Exception as e:
                 log(f"live: {e!r}")
                 time.sleep(300)

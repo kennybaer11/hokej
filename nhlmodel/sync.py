@@ -393,11 +393,11 @@ def ensure_base(log=print):
     return True
 
 
-def send_log(text):
+def send_log(text, name=ROLE):
     """The server's last log lines, readable from the laptop (there is no other way to see them)."""
     try:
         with _connect() as c:
             c.execute(f"INSERT INTO {S}.sync VALUES ('log/' || %s, %s, %s, clock_timestamp()) ON CONFLICT (path) "
-                      f"DO UPDATE SET body = EXCLUDED.body, updated = EXCLUDED.updated", [ROLE, text[-12000:], ROLE])
+                      f"DO UPDATE SET body = EXCLUDED.body, updated = EXCLUDED.updated", [name, text[-12000:], ROLE])
     except Exception:
         pass

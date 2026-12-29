@@ -10,7 +10,7 @@ import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
-from . import sync
+from . import liveserver, sync
 from .api import DATA
 
 AHEAD = timedelta(hours=14)  # start this long before the first faceoff at the earliest: morning prices
@@ -42,6 +42,10 @@ def main(log=print):
     DATA.mkdir(parents=True, exist_ok=True)
     st, now = _load(), datetime.now(timezone.utc)
     try:
+        if st.get("live_check") != liveserver.CHECK:  # once: can this machine read the sources of the live box?
+            st["live_check"] = liveserver.CHECK
+            if sync.enable(log):
+                sync.send_log(liveserver.check(log), "live")
         games = any(now < s <= now + AHEAD for s in _starts(st)) and st.get("fortuna_blocked") != st["day"]
         settle = time.time() - st.get("settle_checked", 0) > 3600
         if not games and not settle:

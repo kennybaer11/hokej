@@ -113,6 +113,9 @@ only by the machine that claimed it first, so nothing is tipped twice.
 - If Fortuna refuses the server, its reader stays off for the day. It never tries to get past a block.
 - First set-up: `py -m nhlmodel share-base` sends the processed games (3 MB) to the database once.
 - The server's last log lines are in the database: `hockey.sync`, path `log/backup`.
+- The live box of `/hockey/pulls` can run on the server all the time (`nhlmodel/liveserver.py`, `live-server`, cron through
+  `posession/deploy/run_hokej_live.sh`). The laptop then reads only the leagues the server can't, and takes over
+  after 3 minutes of silence (`hockey.pull_live_host`). Which sources the server can read: `hockey.sync`, path `log/live`.
 - The server clones this repo without a key, so it must stay public (or get a deploy key).
 
 ## Telegram and betken.cz
