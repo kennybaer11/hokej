@@ -8,7 +8,8 @@ and does Betano move its player-points prices then? Runs on a game day until the
   season's next unused game numbers, so those few numbers are looked up until all of today's games are found.
 - The players who changed line since their team's last game go to data/nordic_moves.csv.
 - Betano's over/under prices every 10 minutes, and at once when a lineup comes out, into data/nordic_betano.csv.
-Collects only: no picks. It never works around a refusal (Betano's reader switches itself off for the day).
+Paper tips from the line changes go to data/nordic_paper.csv (nordicpaper.py), log only.
+It never works around a refusal (Betano's reader switches itself off for the day).
 """
 import csv
 import hashlib
@@ -20,6 +21,7 @@ import urllib.error
 from datetime import datetime, timedelta
 
 from . import nordic as N
+from . import nordicpaper
 from .api import DATA
 from .books import Betano, Blocked, parse_betano_json
 from .pullfeeds import fetch
@@ -98,11 +100,13 @@ def read_lineup(g):
 
 
 def betano_round(bt, now, lgs):
+    """Saves the prices of today's games still to start; returns {(league, match address): offers}."""
+    got = {}
     for lg in lgs:
         try:
             events = [e for b in bt._get(BETANO[lg]).get("blocks", []) for e in b.get("events", [])]
         except Blocked:
-            return
+            return got
         except Exception as e:
             log(f"betano {N.NAMES[lg]} page failed: {e}")
             continue
@@ -114,7 +118,7 @@ def betano_round(bt, now, lgs):
             try:
                 offers = parse_betano_json(bt._get("/api" + slug))
             except Blocked:
-                return
+                return got
             except Exception as ex:
                 log(f"betano {slug} failed: {ex}")
                 continue
@@ -123,6 +127,15 @@ def betano_round(bt, now, lgs):
                     for p, qs in offers.items() for q in qs]
             append(PRICES, ["ts", "lg", "slug", "min_before", "player", "line", "over", "under"], rows)
             log(f"betano {slug.split('/')[2]}: {len(rows)} prices, {mins} min before")
+            got[(lg, slug)] = offers
+    return got
+
+
+def tips(g, movers, got, now):
+    """Paper tips for one game whose line-up is out, from the prices just read."""
+    slugs = [s for lg, s in got if lg == g["lg"] and word(g["home"]) in s and word(g["away"]) in s]
+    if movers and len(slugs) == 1:
+        nordicpaper.check(g, movers, slugs[0], got[(g["lg"], slugs[0])], now, log=log)
 
 
 def note(g, rows, updated, now, before, last):
@@ -158,6 +171,10 @@ def main():
         lock.bind(("127.0.0.1", 47616))
     except OSError:
         return
+    try:  # also on a day without games
+        nordicpaper.settle(log=log)
+    except Exception as e:
+        log(f"settling the paper tips failed: {e!r}")
     now = datetime.now(N.PRAGUE)
     games = todays_games(now)
     if not games:
@@ -173,6 +190,11 @@ def main():
             last.update(N.last_lines(lg, gl, [t for g in games if g["lg"] == lg for t in (g["home"], g["away"])]))
         except Exception as e:
             log(f"{N.NAMES[lg]}: last lineups failed ({e}) - line moves of today are not listed")
+    models, movers = {}, {}
+    try:
+        models = {lg: nordicpaper.Model(lg, now.date()) for lg in done}
+    except Exception as e:  # the probe runs on without the tips
+        log(f"paper tips are off or incomplete: {e!r}")
     seen, off, bt, last_bt = {}, set(), Betano(log=log), 0.0
     while (now := datetime.now(N.PRAGUE)) < end:
         fresh, todo = set(), [g for g in games if g["start"] > now and g["lg"] not in off]
@@ -194,11 +216,18 @@ def main():
                 note(g, rows, updated, now, old, last)
                 seen[g["id"]] = sig
                 fresh.add(g["lg"])
+                if g["lg"] in models:
+                    movers[g["id"]] = models[g["lg"]].movers(g, rows, last)
         due = time.monotonic() - last_bt >= BETANO_EVERY
         if not bt.blocked and (due or fresh):
             if due:
                 last_bt = time.monotonic()
-            betano_round(bt, now, sorted({g["lg"] for g in todo} if due else fresh))
+            got = betano_round(bt, now, sorted({g["lg"] for g in todo} if due else fresh))
+            for g in todo:
+                try:
+                    tips(g, movers.get(g["id"]), got, datetime.now(N.PRAGUE))
+                except Exception as e:
+                    log(f"paper tips failed: {e!r}")
         time.sleep(LINEUP_EVERY)
     log("all games started - probe done")
 
