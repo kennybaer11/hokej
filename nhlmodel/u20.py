@@ -913,7 +913,9 @@ def main():
         if "--once" in sys.argv:
             return
         games = games or [g for g in state["known"].values() if g["start"] > now]  # the round failed
-        time.sleep(pause(games, now, bt.blocked))
+        wake = datetime.now(PRAGUE) + timedelta(seconds=pause(games, now, bt.blocked))
+        while (left := (wake - datetime.now(PRAGUE)).total_seconds()) > 0:  # short naps: a long sleep stands still while the PC does
+            time.sleep(min(left, 60))
 
 
 if __name__ == "__main__":
