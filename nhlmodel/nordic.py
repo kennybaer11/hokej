@@ -3,7 +3,7 @@
 - Liiga: liiga.fi JSON per game; every player has a `line` (1-4, empty before the lineup is out).
 - SHL:   stats.swehockey.se, one LineUps page (1st-4th Line) and one Events page per game. The page does not
          exist until the league makes it, and game numbers run on through the season.
-Extra players (Liiga's "7. P" / "13. H", SHL's "Extra Players") get line EXTRA: they dress but hardly play.
+Extra players (Liiga's "7. P" / "8. P" / "13. H", SHL's "Extra Players") get line EXTRA: they dress but hardly play.
 Used by nordicprobe.py (when do lineups come out, do prices move) and nordicstudy.py (do line moves matter).
 """
 import json
@@ -21,7 +21,7 @@ PRAGUE = ZoneInfo("Europe/Prague")
 EXTRA = 5
 LIIGA = "https://liiga.fi/api/v2/games"
 SWE = "https://stats.swehockey.se"
-FI_POS = {"H": "F", "KH": "F", "OL": "F", "VL": "F", "13. H": "F", "P": "D", "OP": "D", "VP": "D", "7. P": "D"}
+FI_POS = {"H": "F", "KH": "F", "OL": "F", "VL": "F", "13. H": "F", "P": "D", "OP": "D", "VP": "D", "7. P": "D", "8. P": "D"}
 
 
 # ---- Liiga ---------------------------------------------------------------------------------------
@@ -43,10 +43,15 @@ def fi_lineup(j):
         for p in j.get(k) or []:
             pos = FI_POS.get(p.get("roleCode"))
             if pos and p.get("line"):
-                extra = p["roleCode"] in ("7. P", "13. H")
+                extra = p["roleCode"] in ("7. P", "8. P", "13. H")
                 out.append({"side": side, "pid": p["id"], "name": f'{p["firstName"]} {p["lastName"]}', "pos": pos,
                             "line": EXTRA if extra else p["line"]})
     return out
+
+
+def fi_goalies(j):
+    return {(side, p["id"]) for side, k in (("h", "homeTeamPlayers"), ("a", "awayTeamPlayers"))
+            for p in j.get(k) or [] if p.get("roleCode") == "MV"}
 
 
 def fi_points(j):
@@ -104,6 +109,20 @@ def se_lineup(page):
     return out
 
 
+def se_goalies(page):
+    """{(side, shirt number)}: the home goalies stand above the home lines, the away goalies below the away lines."""
+    out, goalies, fourths = set(), False, 0
+    for r in re.split(r"<tr[^>]*>", page or ""):
+        m = re.match(r"(\d)(?:st|nd|rd|th) Line|Extra Players|(Goalies)", text(r))
+        if m:
+            goalies, fourths = bool(m[2]), fourths + (m[1] == "4")
+        if goalies:
+            for x in re.findall(r"lineUpPlayer[^>]*>(.*?)</div>", r, re.S):
+                if n := re.match(r"(\d+)\. ", text(x)):
+                    out.add(("a" if fourths else "h", int(n[1])))
+    return out
+
+
 def se_codes(page):
     """{'SKE': 'h', 'LHF': 'a'}: the team codes used on the Events page, from the page title."""
     m = re.match(r"(\S+) - (\S+) \(", text(page or ""))
@@ -142,22 +161,25 @@ def game(lg, gid, day, home, away, get=True):
     """One finished game: its skaters with line and points. Kept in data/nordic/, one small file per game."""
     p = CACHE / f"{lg}_{gid}.json"
     if p.exists():
-        return json.loads(p.read_text(encoding="utf-8"))
+        g = json.loads(p.read_text(encoding="utf-8"))
+        if not g["lost"] or "goalies" in g or not get:
+            return g  # files from before 31 Dec 2026 counted a goalie's point as lost: read those once more
     if not get:
         return None
     if lg == "fi":
         j = json.loads(fetch(fi_url(gid)))
-        rows, pts = fi_lineup(j), fi_points(j)
+        rows, pts, goalies = fi_lineup(j), fi_points(j), fi_goalies(j)
         key = "pid"
     else:
         page = fetch(se_url(gid))
-        rows, pts = se_lineup(page), se_points(fetch(se_url(gid, "Events")), se_codes(page))
+        rows, pts, goalies = se_lineup(page), se_points(fetch(se_url(gid, "Events")), se_codes(page)), se_goalies(page)
         key = "num"
-    known = {(r["side"], r[key]) for r in rows}
+    known = {(r["side"], r[key]) for r in rows} | goalies
     for r in rows:
         r["pts"] = pts.get((r["side"], r[key]), 0)
     g = {"lg": lg, "id": gid, "date": str(day), "home": home, "away": away, "rows": rows,
-         "points": sum(pts.values()), "lost": sum(v for k, v in pts.items() if k not in known)}
+         "points": sum(pts.values()), "lost": sum(v for k, v in pts.items() if k not in known),
+         "goalies": sum(v for k, v in pts.items() if k in goalies)}
     CACHE.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(g, ensure_ascii=False), encoding="utf-8")
     return g

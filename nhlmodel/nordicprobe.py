@@ -24,6 +24,7 @@ from . import nordic as N
 from . import nordicpaper
 from .api import DATA
 from .books import Betano, Blocked, parse_betano_json
+from .elhprobe import when_online
 from .pullfeeds import fetch
 from .pullgames import READ
 
@@ -171,18 +172,22 @@ def main():
         lock.bind(("127.0.0.1", 47616))
     except OSError:
         return
+    games = when_online(lambda: todays_games(datetime.now(N.PRAGUE)), log)
+    if games is None:
+        return
     try:  # also on a day without games
         nordicpaper.settle(log=log)
     except Exception as e:
         log(f"settling the paper tips failed: {e!r}")
     now = datetime.now(N.PRAGUE)
-    games = todays_games(now)
     if not games:
         log("no Liiga or SHL games left today - nothing to probe")
         return
     end = max(g["start"] for g in games)
     log("probing " + ", ".join(f'{g["home"]}-{g["away"]} {g["start"]:%H:%M}' for g in games))
-    done = {lg: N.finished(lg) for lg in {g["lg"] for g in games}}
+    done = when_online(lambda: {lg: N.finished(lg) for lg in {g["lg"] for g in games}}, log)
+    if done is None:
+        return
     numbers = free_numbers(done["se"]) if "se" in done else []
     last = {}
     for lg, gl in done.items():

@@ -53,8 +53,31 @@ def get(url):
         return e.code, "", b""
 
 
+def when_online(f, log=log, nap=60):
+    """f(), tried again every minute while the internet or the site is down (30 Dec 2026: no connection at 9:00,
+    both probes crashed and 18 games were missed). None when the day is over first. A refusal is not retried."""
+    day, waiting = datetime.now(PRAGUE).date(), False
+    while datetime.now(PRAGUE).date() == day:
+        try:
+            out = f()
+            if waiting:
+                log("connection is back")
+            return out
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code < 500:
+                raise
+            if not waiting:
+                log(f"no connection ({e}) - trying again every minute")
+            waiting = True
+        time.sleep(nap)
+    log("no connection all day - giving up")
+    return None
+
+
 def todays_games(now):
     st, _, body = get(SCOREBOARD.format(d=f"{now:%Y-%m-%d}"))
+    if st >= 500:
+        raise urllib.error.URLError(f"scoreboard HTTP {st}")
     if st != 200:
         return []
     games = []
@@ -143,8 +166,10 @@ def main():
         lock.bind(("127.0.0.1", 47614))
     except OSError:
         return
+    games = when_online(lambda: todays_games(datetime.now(PRAGUE)))
+    if games is None:
+        return
     now = datetime.now(PRAGUE)
-    games = todays_games(now)
     if not games:
         log("no Extraliga games today - nothing to probe")
         return
