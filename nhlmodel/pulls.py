@@ -395,8 +395,9 @@ def start_daily(log=print, every_h=20, again_h=6):
                 except Exception:
                     turn = age > every_h
                 if turn:
-                    lines = []
-                    run(publish=True, log=lines.append)
+                    lines, failed = [], {}
+                    run(publish=True, log=lines.append, failed=failed)
+                    pullserver.left_alone(datetime.now(pullgames.PRAGUE), failed)  # not asked again today
                     log(f"[{datetime.now():%H:%M}] goalie pulls: " + "; ".join(x for x in lines if x.startswith(("coach", "pulls:")))
                         + (" - " + "; ".join(x for x in lines if "Error" in x) if any("Error" in x for x in lines) else ""))
             except Exception as e:

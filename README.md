@@ -180,6 +180,7 @@ readers run `pulls --reparse --publish` on the laptop once. The server's last ou
 counts as a situation and how the chance for the next game is worked out is described at the top of `nhlmodel/pulls.py`.
 
 - `pulllive.py` reads the same sources while a game is on, for the "playing now" box (`hockey.pull_live`, one row).
+  Not DEL2: its site refused both machines on 30 Dec 2026, so it is read once a day, slowly, for the statistics only.
 - `pullsk.py`: Slovakia, proven pulls only (`pulls --league sk`; also part of the full run). Its source has no goalie
   times, only the goals charged to each goalie, so a pull is seen only when it ended with a goal into the empty net. A
   separate table (`hockey.pull_proven`), never part of the rates or chances.

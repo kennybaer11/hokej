@@ -125,13 +125,23 @@ def due(now=None):
 
 
 def laptop_due(now=None):
-    """Is it the laptop's turn? Not before the server had its time."""
+    """Is it the laptop's turn? Not before the server had its time, and not for sites that have refused it today."""
     now = now or datetime.now(PRAGUE)
-    return now >= day_start(now) + timedelta(hours=HELP) and bool(due(now))
+    return now >= day_start(now) + timedelta(hours=HELP) and bool(set(due(now)) - left_alone(now))
 
 
 def refused(e):
     return isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 429)
+
+
+def left_alone(now, failed=None):
+    """The leagues whose sites have refused this machine today ("2026-12-30 cz"), the refusals in `failed` added."""
+    f, day = pullfeeds.ROOT / "refused.txt", f"{day_start(now):%Y-%m-%d}"
+    no = {x.split()[1] for x in (f.read_text().splitlines() if f.exists() else []) if x.startswith(day)}
+    if new := {lg for lg, e in (failed or {}).items() if refused(e)} - no:
+        no |= new
+        f.write_text("".join(f"{day} {lg}\n" for lg in sorted(no)))
+    return no
 
 
 def main(log=print):
@@ -141,9 +151,7 @@ def main(log=print):
         lines.append(str(m))
         log(m)
 
-    f = pullfeeds.ROOT / "refused.txt"  # "2026-12-30 cz": left alone for that day, the laptop reads it
-    day = f"{day_start(now):%Y-%m-%d}"
-    no = {x.split()[1] for x in (f.read_text().splitlines() if f.exists() else []) if x.startswith(day)}
+    no = left_alone(now)
     todo = [lg for lg in due(now) if lg not in no]
     if not todo:
         return
@@ -153,8 +161,7 @@ def main(log=print):
             return say("no games in the database yet: the laptop has to publish once")
         failed = {}
         pulls.run(fetch=todo, publish=True, log=say, failed=failed)
-        no |= {lg for lg, e in failed.items() if refused(e)}
-        f.write_text("".join(f"{day} {lg}\n" for lg in sorted(no)))
+        no = left_alone(now, failed)
         say(f"===== {datetime.now(PRAGUE):%H:%M} done"
             + (f", failed: {', '.join(failed)}" + (f" (refused: {', '.join(sorted(no))})" if no else "") if failed else ", all read") + " =====")
     except Exception as e:

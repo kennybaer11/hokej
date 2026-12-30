@@ -40,6 +40,7 @@ from .api import DATA
 ROOT = DATA / "pulls"
 UA = "hokej-stats/1.0"
 PAUSE, WORKERS = 0.3, 2  # per league: two requests at a time, a pause after each
+GENTLE = {"d2": 2}  # one request at a time and so many seconds more after each: this site has refused us before
 S3 = "https://s3.dualstack.eu-west-1.amazonaws.com/"
 # season = the year it starts in
 # swehockey ids: regular season, play-offs; add each new one by hand
@@ -622,8 +623,17 @@ def d2_fetch(url, has):
     raise ValueError(f"page without its content: {url}")
 
 
+_d2_pages = {}  # season -> (when, pages): the games list and the coming games come from the same pages
+
+
 def d2_rounds(season):
     """The rounds of a season that count: regular season, play-offs, play-downs; the newest comes with the page itself."""
+    if season not in _d2_pages or time.time() - _d2_pages[season][0] > 1800:
+        _d2_pages[season] = time.time(), _d2_rounds(season)
+    return _d2_pages[season][1]
+
+
+def _d2_rounds(season):
     page = d2_fetch(f"{D2}/spielplan/", D2_FULL) or ""
     ids = re.findall(rf'value="/spielplan/\?round=(\d+)"[^>]*>\s*{season}/{(season + 1) % 100:02d} – (?:Hauptrunde|Play)', page)
     now = re.search(r'\?round=(\d+)" selected', page)
@@ -1077,7 +1087,10 @@ def collect(league, season, log=print, reparse=False):
                 return None
         # reports get corrected in the first days: read those again
         if not p.exists() or (not reparse and g["date"] >= recent):
-            raw = [fetch(u) for u in g["urls"]]
+            raw = []
+            for u in g["urls"]:
+                raw.append(fetch(u))
+                time.sleep(GENTLE.get(league, 0))
             if raw[0] is None or league == "d2" and not d2_whole(raw):
                 return None
             p.write_bytes(gzip.compress(json.dumps(raw, ensure_ascii=False).encode("utf-8")))
@@ -1089,7 +1102,7 @@ def collect(league, season, log=print, reparse=False):
             return None
 
     todo = [g for g in games if g["id"] not in have or g["date"] >= recent]
-    with ThreadPoolExecutor(WORKERS) as ex:
+    with ThreadPoolExecutor(1 if league in GENTLE else WORKERS) as ex:
         for r in ex.map(one, todo):
             if r:
                 have[r["id"]] = r

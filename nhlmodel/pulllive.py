@@ -9,9 +9,9 @@ Same sources and readers as pullfeeds.py, asked while the game is on. One round 
 Only a game near a three-goal deficit late on is asked often (FAST), the others every SLOW seconds.
 Liiga and the DEL need no coach here; the chances are added by the site from hockey.pull_team.
 
-Where the clock comes from: Liiga, Mestis, DEL2, Ligue Magnus, ICE, Metal Ligaen and Sweden show it. The National League gives whole minutes, the
+Where the clock comes from: Liiga, Mestis, Ligue Magnus, ICE, Metal Ligaen and Sweden show it. The National League gives whole minutes, the
 Extraliga the minute of the last comment (its pulls too: 86 of 133 found this season, 5 false), the DEL and the Elite League only the time of the last event.
-DEL2 says nothing of goalies leaving, but the box score counts their minutes along: when the clock runs and the
+DEL2 (not read live at present, see GAMES) says nothing of goalies leaving, but the box score counts their minutes along: when the clock runs and the
 goalie's time does not, the net is empty (d2_parsed). So does the AHL's report (ah_parsed), which
 moves only with an event, about every two minutes: the minute between two is estimated.
 """
@@ -188,8 +188,10 @@ def _ah(season, day):
             yield i, start, *_ah_seen[i][:2], {}, [ah_url(i)]
 
 
+# without DEL2: del-2.org refused both machines on 30 Dec 2026, so it is read once a day for the statistics only. To bring
+# it back add "d2": _d2 (its readers below are kept and work)
 NIGHT = {"nh", "ah"}  # played across midnight in Prague
-GAMES = {"nh": _nh, "ah": _ah, "fi": _fi, "me": _me, "de": _de, "d2": _d2, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
+GAMES = {"nh": _nh, "ah": _ah, "fi": _fi, "me": _me, "de": _de, "ch": _ch, "at": _hz("icehl.hokejovyzapis.cz"), "se": _se("se"), "sa": _se("sa"),
          "dk": _hz("den.hokejovyzapis.cz"), "cz": _cz, "uk": _uk, "fr": _fr, "sp": _sp}
 
 

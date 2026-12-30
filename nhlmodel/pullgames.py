@@ -194,5 +194,7 @@ def read_all(log=print, leagues=None, failed=None):
             if failed is not None:
                 failed.setdefault(lg, e)
             return lg, None
+    from .pullserver import refused  # a site that has just refused is not asked a second time
+    no = {lg for lg, e in (failed or {}).items() if refused(e)}
     with ThreadPoolExecutor(len(READ)) as ex:
-        return {lg: g for lg, g in ex.map(one, [lg for lg in READ if not leagues or lg in leagues]) if g is not None}
+        return {lg: g for lg, g in ex.map(one, [lg for lg in READ if lg not in no and (not leagues or lg in leagues)]) if g is not None}
