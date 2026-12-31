@@ -104,11 +104,15 @@ def evaluate(model, proj_rows, offer_map, teams, anchors=None):
     anchors = anchors or {}
     by_id = {r["id"]: r for r in proj_rows}
     out = []
+    # one entry per player: bookmakers spell some names differently ('Viggo Bjorck' / 'Viggo Björck', 'Mitch' /
+    # 'Mitchell' Marner), and by name each spelling became its own row and its own tip (31 Dec 2026)
+    by_pid = {}
     for name, lines in offer_map.items():
         pid = _match(model, name, teams)
-        r = by_id.get(pid)
-        if r is None:
-            continue
+        if pid in by_id:
+            by_pid.setdefault(pid, []).extend(lines)
+    for pid, lines in by_pid.items():
+        r = by_id[pid]
         lam, lam_base = r["lines"]["lam"], r["base"]["lam"]
         # the market's 1+ chance before the news (else now), as a Poisson mean, times the lineup effect
         p1_now, kind = novig_1plus(lines)
