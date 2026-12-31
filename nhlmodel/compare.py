@@ -6,7 +6,7 @@ model's. Once the games are processed (data/processed/<game id>.json) this score
 
 - log loss of market, model and blends (market + k * (model - market)): the best k says how much
   of the model's disagreement with the market is worth keeping (0 = ignore the model);
-- the line weight replayed (lam_base + w / LINE_WEIGHT * (lam - lam_base)): is a reported line
+- the line weight replayed (lam_base + w / weight used * (lam - lam_base)): is a reported line
   change worth more or less than the 0.5 the backtest chose? (rows of players moved down logged from
   26 Dec 2026 on already use 0.25 for their ice time, so for them this replay is only approximate)
 - the players whose role changed, and the ones where the model disagrees most - where picks come
@@ -21,7 +21,7 @@ import math
 from collections import defaultdict
 
 from .api import PROCESSED
-from .model import LINE_WEIGHT
+from .model import LINE_WEIGHT, OTHER_WEIGHT, TOP_WEIGHT, WEIGHTS_SINCE, line_weight
 from .watch import MODEL_MARKET
 
 ROLE_MIN = 0.02  # same threshold as the PICK rule
@@ -69,6 +69,11 @@ def load():
     return out, pending
 
 
+def _used(r):
+    """The line weight a logged row was made with."""
+    return line_weight(r["slot"], r["pp"]) if r["logged_at"] >= WEIGHTS_SINCE else LINE_WEIGHT
+
+
 def _score(rows, f):
     return sum(_ll(f(r), r["y"]) for r in rows) / len(rows)
 
@@ -87,10 +92,10 @@ def _block(rows, title, log):
         s = _score(rows, lambda r: r["market_p"] + k * (r["model_p"] - r["market_p"]))
         name = "market" if k == 0 else "model" if k == 1 else f"market + {k:.2f} x (model - market)"
         log(f"    {name:38} {s:.5f}  {s - mk:+.5f}")
-    log(f"  line weight replayed (model only; now {LINE_WEIGHT})")
+    log(f"  line weight replayed (model only; now {TOP_WEIGHT} first line + PP1, {OTHER_WEIGHT} the rest)")
     for w in (0, 0.25, 0.5, 0.75, 1.0):
         def p(r, w=w):
-            lam = max(1e-6, r["lam_base"] + (w / LINE_WEIGHT) * (r["lam"] - r["lam_base"]))
+            lam = max(1e-6, r["lam_base"] + (w / _used(r)) * (r["lam"] - r["lam_base"]))
             return _p_over(lam, r["point"])
         s = _score(rows, p)
         log(f"    weight {w:<4}  {s:.5f}  {s - mk:+.5f}")

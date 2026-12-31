@@ -1,12 +1,12 @@
 """Ice time: what the reported lines said a player would play vs what he played.
 
 When a team's lines for tonight come in, the watcher writes each player's usual ice time (his
-recent EV + PP minutes), the ice time the new slot implies (the full shift, before LINE_WEIGHT)
+recent EV + PP minutes), the ice time the new slot implies (the full shift, before the line weight)
 and the slots, to data/toi_expected.csv. After the game the shift data has the real minutes.
 
 `py -m nhlmodel toi` compares them:
   - moved players: did the minutes move the way the lines said, and by how much of the
-    implied change? (the share that holds is what LINE_WEIGHT should be, for ice time)
+    implied change? (the share that holds is what model.line_weight should be, for ice time)
   - real demotions (edges.demoted, the rule for unders): did they really play less?
   - logged picks: usual / expected / actual minutes per pick.
 Coaches reshuffle lines during games, so a reported demotion is worth only what holds on the ice.
@@ -164,7 +164,7 @@ def report(log=print, min_move=1.5):
     if n:
         a = sum(abs(r["toi_actual"] - r["toi_base"]) for r in still) / n
         log(f"  {'no big change said':34} n={n:4}  usual vs played differ by {a:.1f} min on average (game-to-game noise)")
-    log(f"  (the model trusts {M.TOI_UP:.0%} of a promotion's ice time, {M.TOI_DOWN:.0%} of a demotion's; "
+    log(f"  (the model trusts {M.TOP_WEIGHT:.0%} of a change to first line + PP1, {M.OTHER_WEIGHT:.0%} of any other; "
         "'share that held' is what the games say)")
     if dem:
         log("  real demotions, one by one:")

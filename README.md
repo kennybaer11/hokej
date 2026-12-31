@@ -319,7 +319,15 @@ Line-change spots:
 
 The raw lineup effect overshoots by about 2×, so `LINE_WEIGHT = 0.5` trusts half of it.
 From 26 Dec 2026 only a quarter of the ice time a player loses by moving down is trusted (`TOI_DOWN = 0.25`): on the
-lines as reported before 46 games, players moved down kept scoring as usual. Retest in January.
+lines as reported before 46 games, players moved down kept scoring as usual.
+
+From 31 Dec 2026 the share depends on the new role (`model.line_weight`): 50% for first line + first power play, 20% for
+every other change, up or down. Test: each team's lines from its previous game taken as tonight's (186 game days, 47,588
+player-games). For players moved up, the share of the change that showed in points was 51% on first line + first power
+play, 32% first line only, 21% second line + first power play, 10% second line, 13% third line, 5% defence on the first
+power play, none for other defencemen; 22% overall. Replayed on 95 games with real two-way prices, 1+ bets with a 5%
+edge fell from 146 (promised +17.8u, made -3.6u) to 47 (+5.9u, -2.7u): the edge is more honest, a profit is not proven.
+The old weights are kept only to measure the size of a role change (`edges.role_change`).
 
 Memory: scoring rates weight past games by a mix of a 120-day half-life (70%) and a 480-day one
 (30%). With 120 days alone the model overreacted to early-season form. In Nov–Dec 2026, players

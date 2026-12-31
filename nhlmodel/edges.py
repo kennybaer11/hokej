@@ -91,6 +91,12 @@ def novig_1plus(quotes):
     return None, None
 
 
+def role_change(r):
+    """Size of a projected player's role change (1+ chance), always at the weights before 31 Dec 2026, so that MIN_ROLE
+    and CANCEL_ROLE keep their meaning whatever share of a change the price now trusts (model.line_weight)."""
+    return r["lines"].get("p1_ref", r["lines"]["p1"]) - r["base"]["p1"]
+
+
 def evaluate(model, proj_rows, offer_map, teams, anchors=None):
     """proj_rows: output of Model.project_lineup (both teams). Returns one row per player/line/side.
     anchors: {player_id: market no-vig 1+ chance before tonight's line news} (see module doc).
@@ -131,7 +137,7 @@ def evaluate(model, proj_rows, offer_map, teams, anchors=None):
                     "season": tuple(getattr(model, "season", {}).get(pid, (0, 0))),
                     "quotes": [(d["book"], d[side]) for d in quotes],
                     "ev": (f if f is not None else p) * best[side] - 1,
-                    "n_books": len(quotes), "role_diff": r["lines"]["p1"] - r["base"]["p1"],
+                    "n_books": len(quotes), "role_diff": role_change(r),
                     # the player's own ice time (seconds) tonight vs his recent usage (line / PP unit moves only,
                     # not linemate quality): negative = he was moved down
                     "toi_diff": (r["lines"]["ev_toi"] + r["lines"]["pp_toi"])
@@ -375,7 +381,7 @@ def lost_reason(proj_rows, event_id, team, unmatched=()):
             if len(by_id) >= 16 and not name_key(t["player"].split()[-1]) & odd:  # fewer: a half-filled report
                 out.append(dict(t, why="out"))
             continue
-        role = r["lines"]["p1"] - r["base"]["p1"]
+        role = role_change(r)
         if (role if t["side"] == "over" else -role) < CANCEL_ROLE:
             out.append(dict(t, why="role"))
     return out

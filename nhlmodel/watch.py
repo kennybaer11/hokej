@@ -349,7 +349,7 @@ class Watcher:
 
         moved = {c[5:].split(":")[0] for c in changes}
         flagged = [r for r in rows if r["name"] in moved
-                   or abs(r["lines"]["p1"] - r["base"]["p1"]) >= self.threshold]
+                   or abs(edges.role_change(r)) >= self.threshold]
         if not changes and not force:
             return None
 
@@ -664,7 +664,7 @@ def telegram_text(team, opp, game, changes, flagged, best, min_ev=edges.MIN_EV):
     on the side the move favours - compare it with Sazkabet / Betano on the phone."""
     import html
     e = html.escape
-    movers = sorted((r for r in flagged if abs(r["lines"]["p1"] - r["base"]["p1"]) >= edges.MIN_ROLE),
+    movers = sorted((r for r in flagged if abs(edges.role_change(r)) >= edges.MIN_ROLE),
                     key=lambda r: -abs(r["lines"]["p1"] - r["base"]["p1"]))[:5]
     if not movers and not best:
         return None

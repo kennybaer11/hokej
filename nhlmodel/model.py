@@ -24,8 +24,23 @@ K_PP_MIN = 50        # minutes of PP on-ice time
 A_IPP_EV = 8         # on-ice EV goals
 A_IPP_PP = 5         # on-ice PP goals
 B_OTH = 20           # games
-LINE_WEIGHT = 0.5    # fraction of the lineup-implied change to trust (tuned by backtest)
-# The change split in two parts with their own weights (defaults = LINE_WEIGHT, the old behaviour):
+# How much of the lineup-implied change to trust, by the new role. 31 Dec 2026: with the lines of each team's previous
+# game as tonight's (186 game days, 47,588 player-games, nothing seen from the game itself), 51% of the change came
+# true in points for players moved up to the first line AND first power play, 22% for all promotions (0-32% in the
+# other roles), 23% for players moved down. On the lines as reported, 23% / 31% of the ice time change held.
+TOP_WEIGHT = 0.5     # first line + first power play
+OTHER_WEIGHT = 0.2   # every other change, up or down
+WEIGHTS_SINCE = "2026-12-31T10:07:26+00:00"  # rows logged earlier used the weights below (see compare)
+
+
+def line_weight(slot, pp):
+    return TOP_WEIGHT if slot == "L1" and pp == "PP1" else OTHER_WEIGHT
+
+
+# The weights before 31 Dec 2026. They still measure the SIZE of a role change ("p1_ref": edges.role_change), so the
+# limits on it (edges.MIN_ROLE, CANCEL_ROLE) and the logged role_diff mean the same as before; they price nothing.
+LINE_WEIGHT = 0.5    # tuned by backtest on the lines actually played
+# The change split in two parts with their own weights (defaults = LINE_WEIGHT):
 # ice time from the new slot (up / down separately) and the linemates' / PP unit's scoring rate.
 TOI_UP = 0.5
 TOI_DOWN = 0.25     # 26 Dec 2026: with the lines as reported before 46 games (14-22 Dec), players moved down scored
@@ -384,10 +399,10 @@ class Model:
             mates_only = self.project(p, opp, pp_toi=own_pp, ev_line=u["ev_line"], pp_line=u["pp_line"],
                                       g_adj=g_adj, post=post)
             parts = {"base": base["lam"], "toi": toi_only["lam"], "mates": mates_only["lam"], "both": new["lam"]}
-            full_toi = new["ev_toi"] + new["pp_toi"]
             new["ev_toi_full"], new["pp_toi_full"] = new["ev_toi"], new["pp_toi"]
-            wt = TOI_UP if full_toi >= base["ev_toi"] + base["pp_toi"] else TOI_DOWN
-            lam = blend(parts["base"], parts["toi"], parts["mates"], parts["both"])
+            wt = line_weight(u["slot"], u["pp"])
+            new["p1_ref"] = poisson_ge(blend(parts["base"], parts["toi"], parts["mates"], parts["both"]), 1)
+            lam = blend(parts["base"], parts["toi"], parts["mates"], parts["both"], wt, wt, wt)
             s = lam / new["lam"] if new["lam"] > 0 else 1.0
             new["lam_ev"], new["lam_pp"], new["lam"] = new["lam_ev"] * s, new["lam_pp"] * s, lam
             for k in ("ev_toi", "pp_toi"):
