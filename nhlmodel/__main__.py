@@ -170,6 +170,11 @@ def cmd_pulls_server(a):
     pullserver.main()
 
 
+def cmd_pulls_add(a):
+    from . import pullsaved
+    pullsaved.main(a.folder, a.publish)
+
+
 def cmd_pulls(a):
     if a.live:
         from . import pulllive
@@ -261,6 +266,10 @@ def main(argv=None):
     p.add_argument("--publish", action="store_true", help="also copy the result to betken.cz's database")
     p.add_argument("--live", action="store_true", help="keep reading the games being played now (Ctrl+C ends it)")
     p.set_defaults(f=cmd_pulls)
+    p = sub.add_parser("pulls-add", help="DEL2 games from pages saved in the browser (Spielbericht + Spielerstats)")
+    p.add_argument("folder", nargs="?", help="where the saved pages are (default: Downloads)")
+    p.add_argument("--publish", action="store_true", help="also update betken.cz")
+    p.set_defaults(f=cmd_pulls_add)
     p = sub.add_parser("backtest", help="walk-forward backtest")
     p.add_argument("--start", required=True)
     p.add_argument("--end")

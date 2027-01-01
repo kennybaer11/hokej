@@ -181,6 +181,9 @@ counts as a situation and how the chance for the next game is worked out is desc
 
 - `pulllive.py` reads the same sources while a game is on, for the "playing now" box (`hockey.pull_live`, one row).
   Not DEL2: its site refused both machines on 30 Dec 2026, so it is read once a day, slowly, for the statistics only.
+- `pullsaved.py`: while del-2.org refuses the program, DEL2 games are added by hand. Save a finished game's "Spielbericht" and
+  "Spielerstats" in the browser (Ctrl+S, into Downloads), then `py -m nhlmodel pulls-add --publish`. It asks the site for nothing. Save every
+  game in which a team was three down in the third period, also those without a pull, or the rates come out too high.
 - `pullsk.py`: Slovakia, proven pulls only (`pulls --league sk`; also part of the full run). Its source has no goalie
   times, only the goals charged to each goalie, so a pull is seen only when it ended with a goal into the empty net. A
   separate table (`hockey.pull_proven`), never part of the rates or chances.
