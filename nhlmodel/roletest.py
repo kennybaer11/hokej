@@ -1,4 +1,4 @@
-"""Paper test of three kinds of lineup change:  py -m nhlmodel.roletest
+"""Paper test of four kinds of lineup change:  py -m nhlmodel.roletest
 
 On 27 Dec 2026 the size of a role change said nothing about beating the price, but two kinds of change looked
 better than the rest among about 15 groups tried on 14-26 Dec, which luck alone can produce. So the rules were
@@ -9,6 +9,11 @@ fixed that day and only games from START on count:
   cold: a 'drop' player without a point in his last COLD or more games    -> 'no point'
         (added the same day on the user's idea, before looking: 36 of 42 won on 15-26 Dec, the price said 68.5%. A cold
         streak without a line drop was priced right. These bets are also in 'drop', so never add the two up.)
+  step: a player on the first line AND first power play whose chance of a point rose only a little, STEP (2 to
+        5 points, model_market's role_diff)                                -> '1+ point'
+        (added 1 Jan 2027, games from that day: on 14-31 Dec 74 such players scored in 66%, the price said 53%, while
+        bigger jumps to the same role scored less than their price. One of 8 groups looked at, so luck can explain it.
+        By the rules below, at the first report instead of the last, the same days give 54 bets: 61% won, price 52%.)
 
 One paper bet of 1 unit per player and game, at the first report that puts him in the group, at the best price
 among the books that quote both sides (Betano; Chance and SazkaBet when read) in the first 10 minutes of prices
@@ -27,11 +32,14 @@ from datetime import datetime, timedelta, timezone
 from .api import DATA, PROCESSED
 
 START = "2026-12-27"
-DECIDE = {"drop": 400, "pp1": 200, "cold": 100}
-SIDE = {"drop": "under", "pp1": "over", "cold": "under"}
+STARTS = {"step": "2027-01-01"}  # groups added later count from their own day
+DECIDE = {"drop": 400, "pp1": 200, "cold": 100, "step": 200}
+SIDE = {"drop": "under", "pp1": "over", "cold": "under", "step": "over"}
+STEP = (0.02, 0.05)
 COLD, COLD_GAMES = 3, 10  # games in a row without a point; games played this season to be judged at all
 NAME = {"drop": "dropped a line, bet 'no point'", "pp1": "onto first power play, bet '1+ point'",
-        "cold": f"line drop + {COLD}+ games no point, 'no point'"}
+        "cold": f"line drop + {COLD}+ games no point, 'no point'",
+        "step": "first line + PP1, small step up, '1+'"}
 OUT = DATA / "role_test.csv"
 
 
@@ -61,7 +69,17 @@ def groups(r, dry=None):
     now, usual = line(r["slot"]), line(r["usual_slot"])
     out = ["drop"] if now and usual and now > usual else []
     out += ["cold"] if out and dry is not None and dry >= COLD else []
-    return out + (["pp1"] if r["pp"] == "PP1" and r["usual_pp"] != "PP1" and r["usual_slot"] else [])
+    out += ["pp1"] if r["pp"] == "PP1" and r["usual_pp"] != "PP1" and r["usual_slot"] else []
+    return out + (["step"] if r["slot"] == "L1" and r["pp"] == "PP1" else [])  # its size is checked in bets()
+
+
+def small_step(q):
+    """A model_market row of a first line + first power play player with a small role change."""
+    return q["slot"] == "L1" and q["pp"] == "PP1" and STEP[0] <= float(q["role_diff"] or 0) < STEP[1]
+
+
+def counts(b):
+    return b["day"] >= STARTS.get(b["group"], START)
 
 
 def _utc(s):
@@ -94,7 +112,7 @@ def bets():
                 continue
             x = sorted((q for q in prices[k] if seen - timedelta(minutes=5) <= q[0] < start[k]), key=lambda q: q[0])
             x = [q for t, q in x if t - x[0][0] <= timedelta(minutes=10)]
-            if not x:
+            if not x or g == "step" and not small_step(x[0]):
                 continue
             done.add((k, g))
             best = max(x, key=lambda q: float(q[SIDE[g]] or 0))
@@ -137,10 +155,10 @@ def report(log=print):
             w = csv.DictWriter(f, list(rows[0]))
             w.writeheader()
             w.writerows(rows)
-    log(f"\nRole-change test (rules fixed 27 Dec 2026, paper only, games from {START}):")
+    log(f"\nRole-change test (rules fixed 27 Dec 2026, paper only, games from {START}; small step up from {STARTS['step']}):")
     for g in SIDE:
         for new in (True, False):
-            x = [r for r in rows if r["group"] == g and (r["day"] >= START) == new]
+            x = [r for r in rows if r["group"] == g and counts(r) == new]
             d = [r for r in x if r["status"] in ("win", "loss")]
             head = f"  {NAME[g]:44} " if new else "    (before the start, does not count)          "
             wait = sum(r["status"] == "pending" for r in x)
@@ -163,5 +181,5 @@ if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     for b in report():
-        if b["day"] >= START:
+        if counts(b):
             print(f"    {b['day']} {b['team']} {b['player']:24} {b['change']:20} {b['group']:4} {b['side']:5} @{b['price']:.2f} {b['book']:6} {b['status']} {b['pts']}")
