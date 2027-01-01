@@ -386,7 +386,7 @@ class Watcher:
                 else:
                     lines += ["  " + x for x in edges.format_rows(team_rows, limit=8).splitlines()]
                     new = edges.log_paper(team_rows, _event(game), team, opp,
-                                          "lines changed: " + " | ".join(changes)[:300], meta["updated"], self.min_ev,
+                                          "lines changed: " + " | ".join(changes), meta["updated"], self.min_ev,
                                           log=lines.append)
                     best = [r for r in team_rows if edges.is_pick(r, self.min_ev)]
                     n = len(new)

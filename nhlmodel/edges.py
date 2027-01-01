@@ -297,6 +297,17 @@ def log_paper(*a, **k):
         return _log_paper(*a, **k)
 
 
+def own_first(reason, player):
+    """The explanation stored with a tip: the whole list of line changes, the tipped player's own one first."""
+    from .books import name_key
+    head, _, rest = reason.partition(": ")
+    if head != "lines changed":
+        return reason
+    key = name_key(player)
+    own = lambda c: name_key(c[5:].split(":")[0]) == key  # noqa: E731 - "MOVE Name: ..." / "IN   Name: ..."
+    return f"{head}: " + " | ".join(sorted(rest.split(" | "), key=lambda c: not own(c)))
+
+
 def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev, log=None):
     """Append new picks (see is_pick, and confirmed for edges over BIG_EV) to data/paper_bets.csv (once per
     event/player/side/line). Returns the newly logged rows."""
@@ -347,7 +358,8 @@ def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev, log=None):
                         "model_p": round(r["model_p"], 4), "model_raw": round(r.get("model_raw", r["model_p"]), 4),
                         "anchor": r.get("anchor") or "",
                         "market_p": round(r["market_p"], 4) if r["market_p"] is not None else "",
-                        "ev": round(r["ev"], 4), "reason": reason, "lines_updated": lines_updated or "",
+                        "ev": round(r["ev"], 4), "reason": own_first(reason, r["player"]),
+                        "lines_updated": lines_updated or "",
                         "stake": r["stake"]})
     return new
 
