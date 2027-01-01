@@ -745,16 +745,20 @@ def d2_gone(page, end):
 
 def d2(g, raw):
     """The box score says how long each goalie played, the report which goals fell with a net empty (EN, and EA for the
-    extra attacker), but not when a goalie left: see spells()."""
-    goals, pens = d2_report(raw[0])
+    extra attacker), but not when a goalie left: see spells(). `raw` is the pages, or a game sheet typed in (pullsaved)."""
+    sheet = raw if isinstance(raw, dict) else None
+    goals, pens = d2_report(raw[0]) if not sheet else (sorted((sec(t), w, how) for w in "ha" for t, how in sheet["goals"][w]),
+                                                       [(w, sec(t), m, str(n)) for w in "ha" for t, n, m in sheet["pens"][w]])
     over = [t for t, *_ in goals if t > 3600]
     end = 3600 if not g["ot"] else over[-1] if over and not g["so"] else 3900
-    gone, empty = d2_gone(raw[1], end), {}
+    gone, empty = {w: end - sec(sheet["toi"][w]) for w in "ha"} if sheet else d2_gone(raw[1], end), {}
     for s in "ha":
         n = gone.get(s)
         # more than 8 minutes is a change of goalies never written down
         empty[s] = spells(n, [x[:2] for x in goals], [t for t, w, how in goals if w != s and "EN" in how],
                           [t for t, w, how in goals if w == s and "EA" in how], s) if n and n <= 480 else []
+    if sheet:
+        return game(g, [x[:2] for x in goals], empty, penalties(pens, [x[:2] for x in goals]), sheet["coach"], end, True)
     staff = re.split(r'bg-light fw-bold">', (raw[2] or "").split("<span>Coaches</span>")[-1].split("<span>Offizielle")[0])[1:3]
     coach = [next(iter(re.findall(r">([^<>]+)<span[^>]*>\(Coach\)", x)), None) for x in staff]
     return game(g, [x[:2] for x in goals], empty, penalties(pens, [x[:2] for x in goals]),

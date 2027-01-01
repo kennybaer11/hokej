@@ -4,6 +4,9 @@ del-2.org has refused this program since 30 Dec 2026, so nothing here asks the s
 finished game, saves its "Spielbericht" and its "Spielerstats" (Ctrl+S, any of the browser's formats), and this reads
 the files whose name starts with "DEL2" from the Downloads folder. A third page, "Lineup", is welcome but not needed: the
 coach is taken from the team's other games (pullcoach.assign). The files stay where they are.
+
+The official game sheet (gamesheet_<id>.pdf) has all of it on one page, but as a picture. Claude reads it and writes it
+down as data/pulls/sheets/<id>.json (see sheet()); it is taken only if it agrees with the sheet's own totals.
 Read by the same code as the downloaded reports (pullfeeds.d2), kept in the same files, so the server gets the games too.
 """
 import base64
@@ -62,6 +65,28 @@ def about(s):
                   "urls": [f"{F.D2}{link[1]}/{x}" for x in ("spielbericht", "boxscore", "lineup")]}
 
 
+def sheet(x):
+    """A game sheet written down:
+    {"id", "date", "home", "away", "periods": [[1, 1], [1, 2], [1, 0]] (and overtime), "so": false, "coach": [home, away],
+     "goals": {"h": [["06:13", "PP2"], ...], "a": [...]}, "pens": {"h": [["11:55", 10, 2], ...], "a": [...]}  (time, number, minutes),
+     "toi": {"h": "60:52", "a": "60:52"}  (all goalies together), "ga": {"h": 4, "a": 3}  (goals charged to them)}
+    Returns (game as in about(), what does not agree or '')."""
+    score = [sum(p[i] for p in x["periods"]) for i in (0, 1)]
+    ot = len(x["periods"]) > 3
+    g = {"id": x["id"], "date": x["date"], "home": x["home"], "away": x["away"], "score": score, "so": x["so"], "ot": ot,
+         "urls": [f"{F.D2}/spiel/x_{x['id']}/{k}" for k in ("spielbericht", "boxscore", "lineup")]}
+    for i, w in enumerate("ha"):
+        n = [0] * len(x["periods"])
+        for t, _ in x["goals"][w]:
+            n[min((F.sec(t) - 1) // 1200, len(n) - 1)] += 1
+        if n != [p[i] for p in x["periods"]][:3] + ([0] if x["so"] else [p[i] for p in x["periods"]][3:]):
+            return g, f"goals per period of {g[('home', 'away')[i]]}"
+        bare = sum("EN" in how for _, how in x["goals"]["ah"[i]])
+        if x["ga"][w] + bare != len(x["goals"]["ah"[i]]):
+            return g, f"goals charged to the goalies of {g[('home', 'away')[i]]}"
+    return g, ""
+
+
 def _write(p, x):
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(x, ensure_ascii=False), encoding="utf-8")
@@ -87,20 +112,28 @@ def add(folder, season, log=print):
         g, pages = found.setdefault(a[1]["id"], (a[1], {}))
         g.update(a[1])
         pages[a[0]] = s
+    for p in sorted((F.ROOT / "sheets").glob("*.json")):
+        x = json.loads(p.read_text(encoding="utf-8"))
+        g, wrong = sheet(x)
+        if wrong:
+            log(f"left out: {p.name}: {wrong} do not agree")
+        elif g["id"] not in found:  # the saved pages are the better source
+            found[g["id"]] = g, x
     new = []
-    for g, pages in sorted(found.values(), key=lambda x: x[0]["date"]):
+    for g, pages in sorted(found.values(), key=lambda x: (x[0]["date"], x[0]["id"])):
         name = f"{g['date']} {g['home']} - {g['away']} {g['score'][0]}:{g['score'][1]}"
         y = int(g["date"][:4]) - (int(g["date"][5:7]) < 8)
         if y != season or teams and not {g["home"], g["away"]} <= teams:
             log(f"left out: {name}: not a DEL2 league game of {season}/{(season + 1) % 100:02d}")
             continue
-        if lack := [NAME[i] for i in (0, 1) if i not in pages]:
+        typed = "toi" in pages
+        if lack := [NAME[i] for i in (0, 1) if i not in pages and not typed]:
             if g["id"] not in have:
                 log(f"missing: {name}: save its {' and '.join(lack)} page too")
             continue
-        raw = [pages.get(i) for i in range(3)]
+        raw = pages if typed else [pages.get(i) for i in range(3)]
         r = F.d2({**g, "league": "d2", "season": season}, raw)
-        if not r["ok"] or None in F.d2_gone(raw[1], r["end"]).values():
+        if not r["ok"] or not typed and None in F.d2_gone(raw[1], r["end"]).values():
             log(f"left out: {name}: the page is incomplete, save it again")
             continue
         old = have.get(g["id"])
@@ -117,7 +150,7 @@ def add(folder, season, log=print):
     if new:
         _write(out, have)
         _write(index, list(games.values()))
-    log(f"DEL2: {len(files)} saved pages, {len(new)} games new or changed, {len(have)} in all")
+    log(f"DEL2: {len(files)} saved pages, {sum('toi' in x for _, x in found.values())} game sheets, {len(new)} games new or changed, {len(have)} in all")
     return new
 
 
