@@ -308,9 +308,23 @@ def own_first(reason, player):
     return f"{head}: " + " | ".join(sorted(rest.split(" | "), key=lambda c: not own(c)))
 
 
+def role_note(r):
+    """The player's own role tonight against his usual one, for tips from prices read by hand (no list of changes there)."""
+    moves = []
+    if (r.get("usual_slot") or "-")[1:].isdigit() and r["slot"] != r["usual_slot"]:
+        moves.append((r["usual_slot"], r["slot"]))
+    unit = lambda x: x if x in ("PP1", "PP2") else "no power play"  # noqa: E731
+    if r.get("usual_pp") and unit(r["usual_pp"]) != unit(r["pp"]):
+        moves.append((unit(r["usual_pp"]), unit(r["pp"])))
+    known = (r.get("usual_slot") or "-") != "-"
+    what = ", ".join(f"usually {a}, now {b}" for a, b in moves) or (
+        f"{r['slot']} as usual, linemates changed" if known else f"now {r['slot']}")
+    return f"{r['player']}: {what}"
+
+
 def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev, log=None):
     """Append new picks (see is_pick, and confirmed for edges over BIG_EV) to data/paper_bets.csv (once per
-    event/player/side/line). Returns the newly logged rows."""
+    event/player/side/line). reason: text, or a function of the row. Returns the newly logged rows."""
     seen, taken = set(), 0
     _migrate_paper()
     if PAPER.exists():
@@ -358,7 +372,7 @@ def _log_paper(rows, event, team, opp, reason, lines_updated, min_ev, log=None):
                         "model_p": round(r["model_p"], 4), "model_raw": round(r.get("model_raw", r["model_p"]), 4),
                         "anchor": r.get("anchor") or "",
                         "market_p": round(r["market_p"], 4) if r["market_p"] is not None else "",
-                        "ev": round(r["ev"], 4), "reason": own_first(reason, r["player"]),
+                        "ev": round(r["ev"], 4), "reason": reason(r) if callable(reason) else own_first(reason, r["player"]),
                         "lines_updated": lines_updated or "",
                         "stake": r["stake"]})
     return new

@@ -757,7 +757,8 @@ def paste(w, team, text, min_ev=edges.MIN_EV, log_picks=True, log=print):
                     out.append(f"   {t}: no picks - tonight's lines not reported yet (prices saved as the pre-news anchor)")
                 continue
             new = edges.log_paper([r for r in rows if r["team"] == t], _event(game), t, w.teams[t][0],
-                                  f"manual paste ({book}) after lines {_local(news)}", news, min_ev, log=out.append)
+                                  lambda r, at=_local(news): f"{edges.role_note(r)} | price read from "
+                                  f"{BOOK_NAMES.get(book, book)}, lineup from {at}", news, min_ev, log=out.append)
             n += len(new)
             if new:
                 send_picks(new, game, min_ev, log)
